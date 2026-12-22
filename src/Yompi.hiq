@@ -1,0 +1,3181 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- The series of a figure lie in flat buffers: for series i its kind, its
+-- colour, the first of its points in xs and ys, their count, and for a bar
+-- its width.  A path through a write reference uses the reference up, so
+-- every field is changed by a small function of its own.
+import Standard.Buffer (
+    Buffer,
+    allocateEmpty,
+    initialize,
+    insertBack,
+    removeLast,
+    destroyFree,
+    length,
+    lengthMut,
+    nth,
+    nthMut,
+    storeNth,
+    wholeSpan
+);
+import Standard.String (String, asSpan, destroyString, fromByteBuffer, length as stringLength);
+import Standard.StringBuilder (StringBuilder, makeStringBuilder, writeByte, writeString, finalize);
+import Standard.Png (PngColor, Rgb, Image, makeImage, encodePng, destroyImage);
+import Mirco.Element (Element);
+import Mirco.Array (NdArray, rank, count, dimension, flatGet, destroyNdArray);
+import Mirco.Stats (histogram);
+import Mirco.Math (floor, ceiling, logarithm10, power, absolute, isFinite, pi, sine, cosine, arcTangent2);
+import Mirco.Text (formatFloat64);
+import Mirco.Font (glyphRow);
+
+module body Mirco.Yompi is
+    constant kind_line: Nat8 := 1;
+    constant kind_scatter: Nat8 := 2;
+    constant kind_bar: Nat8 := 3;
+    constant kind_category_bar: Nat8 := 4;
+    constant kind_area: Nat8 := 5;
+    -- The colours of the dark figure, the ground and the ink of axes and
+    -- text, and the guide lines at the ticks.
+    constant dark_background: Nat32 := 1973790;
+    constant dark_ink: Nat32 := 13948116;
+    constant dark_grid: Nat32 := 3947580;
+    -- The rows of a group take this part of the width of the group; rest
+    -- is the gap to the next group.
+    constant group_share: Float64 := 0.8;
+    constant margin_left: Float64 := 70.0;
+    constant margin_right: Float64 := 20.0;
+    constant margin_top: Float64 := 40.0;
+    constant margin_bottom: Float64 := 55.0;
+    -- A colour field of the legend, the space to its name, the space
+    -- after it, its row and the room above it.
+    constant legend_swatch: Float64 := 10.0;
+    constant legend_gap: Float64 := 4.0;
+    constant legend_space: Float64 := 16.0;
+    constant legend_row: Float64 := 16.0;
+    -- The room between the bottom of the plot and the first row of the
+    -- legend: the ticks and their numbers.
+    constant legend_top: Float64 := 30.0;
+    -- The refusal of a legend whose names need more rows than the figure has
+    -- room for below the plot.
+    constant legend_too_tall: Span[Nat8, Static] := "Mirco.Yompi: the names of the legend need more room than the figure has below the plot, so a name would be left out; make the figure taller or name fewer series";
+    -- An area reaches half a step beside its first and its last index.
+    constant area_half: Float64 := 0.5;
+    -- The room between the edge of the pie and the edge of the plot.
+    constant pie_gap: Float64 := 10.0;
+    -- A colour outside 0xRRGGBB: the figure then takes the ground and the
+    -- ink of setDark, since setColors was not called.
+    constant colour_none: Nat32 := 4294967295;
+    -- The space between a name of a category and the axis, the advance of a
+    -- character of a name in the svg and the room of one line of them.
+    constant name_gap: Float64 := 6.0;
+    constant name_advance: Float64 := 6.0;
+    constant name_line: Float64 := 14.0;
+    -- The least and the most the names of the categories may take from the
+    -- left: margin_left, and 40 percent of the width of the figure.
+    constant name_share: Float64 := 0.4;
+
+    record Figure: Linear is
+        width: Index;
+        height: Index;
+        title: Buffer[Nat8];
+        xLabel: Buffer[Nat8];
+        yLabel: Buffer[Nat8];
+        kinds: Buffer[Nat8];
+        colors: Buffer[Nat32];
+        starts: Buffer[Index];
+        counts: Buffer[Index];
+        widths: Buffer[Float64];
+        xs: Buffer[Float64];
+        ys: Buffer[Float64];
+        heat: Buffer[Float64];
+        heatRows: Index;
+        heatCols: Index;
+        names: Buffer[Nat8];
+        categoryCount: Index;
+        stacked: Bool;
+        horizontal: Bool;
+        legend: Buffer[Nat8];
+        dark: Bool;
+        ground: Nat32;
+        ink: Nat32;
+        pie: Bool;
+        pieValues: Buffer[Float64];
+        pieColors: Buffer[Nat32];
+    end;
+    function figure(width: Index, height: Index): Figure is
+        return Figure(width => width, height => height, title => allocateEmpty(), xLabel => allocateEmpty(),
+            yLabel => allocateEmpty(), kinds => allocateEmpty(), colors => allocateEmpty(), starts => allocateEmpty(),
+            counts => allocateEmpty(), widths => allocateEmpty(), xs => allocateEmpty(), ys => allocateEmpty(),
+            heat => allocateEmpty(), heatRows => 0, heatCols => 0, names => allocateEmpty(), categoryCount => 0,
+            stacked => false, horizontal => false, legend => allocateEmpty(), dark => false,
+            ground => colour_none, ink => colour_none, pie => false, pieValues => allocateEmpty(),
+            pieColors => allocateEmpty());
+    end;
+
+    function destroyFigure(f: Figure): Unit is
+        let { width: Index, height: Index, title: Buffer[Nat8], xLabel as x_label: Buffer[Nat8], yLabel as y_label: Buffer[Nat8],
+            kinds: Buffer[Nat8], colors: Buffer[Nat32], starts: Buffer[Index], counts: Buffer[Index],
+            widths: Buffer[Float64], xs: Buffer[Float64], ys: Buffer[Float64], heat: Buffer[Float64],
+            heatRows as heat_rows: Index, heatCols as heat_cols: Index, names: Buffer[Nat8],
+            categoryCount as category_count: Index, stacked as stacked: Bool, legend: Buffer[Nat8],
+            dark as dark: Bool, horizontal as horizontal: Bool, pie as pie_flag: Bool, pieValues as pie_values: Buffer[Float64],
+            pieColors as pie_colors: Buffer[Nat32], ground as ground: Nat32, ink as ink: Nat32 } := f;
+        destroyFree(title);
+        destroyFree(x_label);
+        destroyFree(y_label);
+        destroyFree(kinds);
+        destroyFree(colors);
+        destroyFree(starts);
+        destroyFree(counts);
+        destroyFree(widths);
+        destroyFree(xs);
+        destroyFree(ys);
+        destroyFree(heat);
+        destroyFree(names);
+        destroyFree(legend);
+        destroyFree(pie_values);
+        destroyFree(pie_colors);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function seriesCount(f: &[Figure, R]): Index is
+        var n: Index := length(&(f->kinds));
+        if f->heatRows > 0 then
+            n := n + 1;
+        end if;
+        if n > 1000000 then
+            return 1000000;
+        end if;
+        return n;
+    end;
+
+    -- The colour of the axes and of the text: the ink of setColors when it
+    -- was called, else black, or the light ink of the dark figure.
+    generic [R: Region]
+    function inkOf(f: &[Figure, R]): Nat32 is
+        if f->ink <= 16777215 then
+            return f->ink;
+        end if;
+        if f->dark then
+            return dark_ink;
+        end if;
+        return 0;
+    end;
+
+    -- The ground of the figure: the ground of setColors when it was called,
+    -- else white, or the dark 1e1e1e.
+    generic [R: Region]
+    function groundOf(f: &[Figure, R]): Nat32 is
+        if f->ground <= 16777215 then
+            return f->ground;
+        end if;
+        if f->dark then
+            return dark_background;
+        end if;
+        return 16777215;
+    end;
+
+    -- The ground as one byte for each channel; byteOf sets the three of the
+    -- ground, so a ground that is not grey comes back right.
+    generic [R: Region]
+    function groundByte(f: &[Figure, R]): Nat8 is
+        return byteOf(groundOf(f) / 65536);
+    end;
+
+    generic [R: Region, S: Region]
+    function replaceText(b: &![Buffer[Nat8], R], text: Span[Nat8, S]): Unit is
+        while lengthMut(&~b) > 0 do
+            let dropped: Nat8 := removeLast(&~b);
+        end while;
+        var i: Index := 0;
+        while i < spanLength(text) do
+            insertBack(&~b, text[i]);
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function setTitle(f: &![Figure, R], text: Span[Nat8, S]): Unit is
+        replaceText(&!(f->title), text);
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function setXLabel(f: &![Figure, R], text: Span[Nat8, S]): Unit is
+        replaceText(&!(f->xLabel), text);
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function setYLabel(f: &![Figure, R], text: Span[Nat8, S]): Unit is
+        replaceText(&!(f->yLabel), text);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function pushKind(f: &![Figure, R], kind: Nat8): Unit is
+        insertBack(&!(f->kinds), kind);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function pushColor(f: &![Figure, R], color: Nat32): Unit is
+        insertBack(&!(f->colors), color);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function pushStart(f: &![Figure, R], start: Index): Unit is
+        insertBack(&!(f->starts), start);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function pushCount(f: &![Figure, R], n: Index): Unit is
+        insertBack(&!(f->counts), n);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function pushWidth(f: &![Figure, R], w: Float64): Unit is
+        insertBack(&!(f->widths), w);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function pushX(f: &![Figure, R], x: Float64): Unit is
+        insertBack(&!(f->xs), x);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function pushY(f: &![Figure, R], y: Float64): Unit is
+        insertBack(&!(f->ys), y);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function pointCount(f: &![Figure, R]): Index is
+        return lengthMut(&!(f->xs));
+    end;
+
+    -- A series of n points whose values are already in xs and ys from start.
+    generic [R: Region]
+    function addSeries(f: &![Figure, R], kind: Nat8, color: Nat32, start: Index, n: Index, w: Float64): Unit is
+        pushKind(&~f, kind);
+        pushColor(&~f, color);
+        pushStart(&~f, start);
+        pushCount(&~f, n);
+        pushWidth(&~f, w);
+        return nil;
+    end;
+
+    generic [R: Region, S: Region, Q: Region]
+    function addPoints(f: &![Figure, R], x: &[NdArray[Float64], S], y: &[NdArray[Float64], Q], kind: Nat8, color: Nat32): Unit is
+        let start: Index := pointCount(&~f);
+        let n: Index := count(x);
+        var i: Index := 0;
+        while i < n do
+            pushX(&~f, flatGet(x, i));
+            pushY(&~f, flatGet(y, i));
+            i := i + 1;
+        end while;
+        addSeries(&~f, kind, color, start, n, 0.0);
+        return nil;
+    end;
+
+    generic [R: Region, S: Region, Q: Region]
+    function addLine(f: &![Figure, R], x: &[NdArray[Float64], S], y: &[NdArray[Float64], Q], color: Nat32): Unit is
+        addPoints(&~f, x, y, kind_line, color);
+        return nil;
+    end;
+
+    generic [R: Region, S: Region, Q: Region]
+    function addScatter(f: &![Figure, R], x: &[NdArray[Float64], S], y: &[NdArray[Float64], Q], color: Nat32): Unit is
+        addPoints(&~f, x, y, kind_scatter, color);
+        return nil;
+    end;
+
+    -- The bars start at the left edge of each bin; their height is its count.
+    generic [R: Region, S: Region]
+    function addHistogram(f: &![Figure, R], values: &[NdArray[Float64], S], bins: Index, color: Nat32): Unit is
+        var low: Float64 := 0.0;
+        var high: Float64 := 0.0;
+        var seen: Bool := false;
+        var i: Index := 0;
+        while i < count(values) do
+            let v: Float64 := flatGet(values, i);
+            if isFinite(v) then
+                if (not seen) or (v < low) then
+                    low := v;
+                end if;
+                if (not seen) or (v > high) then
+                    high := v;
+                end if;
+                seen := true;
+            end if;
+            i := i + 1;
+        end while;
+        if not (high > low) then
+            high := low + 1.0;
+        end if;
+        let counts: NdArray[Int64] := histogram(values, bins, low, high);
+        let w: Float64 := (high - low) / wide(bins);
+        let start: Index := pointCount(&~f);
+        var b: Index := 0;
+        while b < bins do
+            pushX(&~f, low + (w * wide(b)));
+            pushY(&~f, float(flatGet(&counts, b)));
+            b := b + 1;
+        end while;
+        destroyCounts(counts);
+        addSeries(&~f, kind_bar, color, start, bins, w);
+        return nil;
+    end;
+
+    function destroyCounts(a: NdArray[Int64]): Unit is
+        destroyNdArray(a);
+        return nil;
+    end;
+
+    -- The names of the categories, one to a line; the count is the lines,
+    -- an empty line counted too, and 1 for empty text.
+    generic [R: Region, S: Region]
+    function setCategories(f: &![Figure, R], names: Span[Nat8, S]): Unit is
+        f->categoryCount := countLines(names);
+        replaceText(&!(f->names), names);
+        return nil;
+    end;
+
+    generic [S: Region]
+    function countLines(names: Span[Nat8, S]): Index is
+        var lines: Index := 1;
+        var i: Index := 0;
+        while i < spanLength(names) do
+            if names[i] = 10 then
+                lines := lines + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return lines;
+    end;
+
+    -- The first byte of line c of a text of lines, a line feed between them.
+    generic [S: Region]
+    function lineStart(text: &[Buffer[Nat8], S], c: Index): Index is
+        var start: Index := 0;
+        var seen: Index := 0;
+        var i: Index := 0;
+        while i < length(text) do
+            if seen = c then
+                return start;
+            end if;
+            if nth(text, i) = 10 then
+                seen := seen + 1;
+                start := i + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return start;
+    end;
+
+    -- The count of bytes of line c of a text of lines, without the line feed.
+    generic [S: Region]
+    function lineLength(text: &[Buffer[Nat8], S], c: Index): Index is
+        let start: Index := lineStart(text, c);
+        var i: Index := start;
+        while (i < length(text)) and (nth(text, i) /= 10) do
+            i := i + 1;
+        end while;
+        return i - start;
+    end;
+
+    -- The first byte of the name of category c.
+    generic [R: Region]
+    function nameStart(f: &[Figure, R], c: Index): Index is
+        return lineStart(&(f->names), c);
+    end;
+
+    -- The count of bytes of the name of category c, without the line feed.
+    generic [R: Region]
+    function nameLength(f: &[Figure, R], c: Index): Index is
+        return lineLength(&(f->names), c);
+    end;
+
+    -- The smaller of two counts.
+    function smaller(a: Index, b: Index): Index is
+        if a < b then
+            return a;
+        end if;
+        return b;
+    end;
+
+    -- The count of the lines of the legend that name a series: none
+    -- without text, and at most one for each series.
+    generic [R: Region]
+    function legendLines(f: &[Figure, R]): Index is
+        if length(&(f->legend)) = 0 then
+            return 0;
+        end if;
+        return smaller(countLines(wholeSpan(&(f->legend))), length(&(f->kinds)));
+    end;
+
+    -- The width in pixels of the name of legend line s.
+    generic [R: Region]
+    function legendLabelWidth(f: &[Figure, R], s: Index, pixel_font: Bool): Float64 is
+        let n: Index := lineLength(&(f->legend), s);
+        if pixel_font then
+            return textWidth(n, 1);
+        end if;
+        return wide(n) * 6.0;
+    end;
+
+    -- The width of the colour field and the name of legend line s, with the
+    -- space after it.
+    generic [R: Region]
+    function legendEntryWidth(f: &[Figure, R], s: Index, pixel_font: Bool): Float64 is
+        return (legend_swatch + legend_gap) + legendLabelWidth(f, s, pixel_font) + legend_space;
+    end;
+
+    -- The count of the rows the legend wraps into: the colour field and the
+    -- name of each named series side by side while the plot is wide enough.
+    -- A figure without names has no row.
+    generic [R: Region]
+    function legendRows(f: &[Figure, R], plot_width: Float64, pixel_font: Bool): Index is
+        let lines: Index := legendLines(f);
+        if lines = 0 then
+            return 0;
+        end if;
+        var rows: Index := 0;
+        var used: Float64 := 0.0;
+        var s: Index := 0;
+        while s < lines do
+            if lineLength(&(f->legend), s) > 0 then
+                let w: Float64 := legendEntryWidth(f, s, pixel_font);
+                if (rows = 0) or ((used > 0.0) and ((used + w) > plot_width)) then
+                    rows := rows + 1;
+                    used := 0.0;
+                end if;
+                used := used + w;
+            end if;
+            s := s + 1;
+        end while;
+        return rows;
+    end;
+
+    -- The rows of the legend, all of them: a name is never left out, so the
+    -- plot grows shorter by the room they take, down to one row of pixels.
+    -- Names that do not fit even then cannot be shown under the plot and
+    -- never over the data as setLegend promises: the figure is refused
+    -- instead of drawn without them.
+    generic [R: Region]
+    function legendRowsThatFit(f: &[Figure, R], plot_width: Float64, pixel_font: Bool): Index is
+        let rows: Index := legendRows(f, plot_width, pixel_font);
+        if rows = 0 then
+            return 0;
+        end if;
+        let room: Float64 := (wide(f->height) - margin_top) - margin_bottom;
+        let fits: Float64 := floor(((room - legend_top) - 1.0) / legend_row);
+        if not (fits >= 1.0) or (wide(rows) > fits) then
+            abort(legend_too_tall);
+        end if;
+        return rows;
+    end;
+
+    -- The room the legend takes below the plot, none without a name.
+    generic [R: Region]
+    function legendHeight(f: &[Figure, R], plot_width: Float64, pixel_font: Bool): Float64 is
+        let rows: Index := legendRowsThatFit(f, plot_width, pixel_font);
+        if rows = 0 then
+            return 0.0;
+        end if;
+        return legend_top + (wide(rows) * legend_row);
+    end;
+
+    -- The value of row s at category c, or 0 for a category the row does not reach.
+    generic [R: Region]
+    function rowValue(f: &[Figure, R], s: Index, c: Index): Float64 is
+        if c < nth(&(f->counts), s) then
+            return nth(&(f->ys), nth(&(f->starts), s) + c);
+        end if;
+        return 0.0;
+    end;
+
+    -- The sum of the positive values of the rows at category c, 0 without any.
+    generic [R: Region]
+    function positiveSum(f: &[Figure, R], c: Index): Float64 is
+        var total: Float64 := 0.0;
+        var r: Index := 0;
+        while r < length(&(f->kinds)) do
+            if nth(&(f->kinds), r) = kind_category_bar then
+                let v: Float64 := rowValue(f, r, c);
+                if isFinite(v) and (v > 0.0) then
+                    total := total + v;
+                end if;
+            end if;
+            r := r + 1;
+        end while;
+        return total;
+    end;
+
+    -- How far the negative values of the rows reach down at category c, as a positive number.
+    generic [R: Region]
+    function negativeSum(f: &[Figure, R], c: Index): Float64 is
+        var total: Float64 := 0.0;
+        var r: Index := 0;
+        while r < length(&(f->kinds)) do
+            if nth(&(f->kinds), r) = kind_category_bar then
+                let v: Float64 := rowValue(f, r, c);
+                if isFinite(v) and (v < 0.0) then
+                    total := total + (0.0 - v);
+                end if;
+            end if;
+            r := r + 1;
+        end while;
+        return total;
+    end;
+
+    -- The place of the bar row s among the bar rows, 0 for the first.
+    generic [R: Region]
+    function rowOrdinal(f: &[Figure, R], s: Index): Index is
+        var j: Index := 0;
+        var r: Index := 0;
+        while r < s do
+            if nth(&(f->kinds), r) = kind_category_bar then
+                j := j + 1;
+            end if;
+            r := r + 1;
+        end while;
+        return j;
+    end;
+
+    -- The count of the bar rows.
+    generic [R: Region]
+    function rowCount(f: &[Figure, R]): Index is
+        var m: Index := 0;
+        var r: Index := 0;
+        while r < length(&(f->kinds)) do
+            if nth(&(f->kinds), r) = kind_category_bar then
+                m := m + 1;
+            end if;
+            r := r + 1;
+        end while;
+        return m;
+    end;
+
+    -- The value bar row s starts from at category c: the positive or the
+    -- negative sums of the rows before it, or 0 side by side.
+    generic [R: Region]
+    function barBase(f: &[Figure, R], s: Index, c: Index, positive: Bool): Float64 is
+        if not f->stacked then
+            return 0.0;
+        end if;
+        var total: Float64 := 0.0;
+        var r: Index := 0;
+        while r < s do
+            if nth(&(f->kinds), r) = kind_category_bar then
+                let v: Float64 := rowValue(f, r, c);
+                if isFinite(v) then
+                    if positive and (v > 0.0) then
+                        total := total + v;
+                    else if (not positive) and (v < 0.0) then
+                        total := total + v;
+                    end if;
+                end if;
+            end if;
+            r := r + 1;
+        end while;
+        return total;
+    end;
+
+    -- The left and the right edge of the bar of row s at category c, in
+    -- the units of x: stacked the whole group share, side by side its part.
+    generic [R: Region]
+    function barLeft(f: &[Figure, R], s: Index, c: Index): Float64 is
+        let centre: Float64 := wide(c);
+        if f->stacked then
+            return centre - (group_share / 2.0);
+        end if;
+        let m: Index := rowCount(f);
+        let part: Float64 := group_share / wide(m);
+        return (centre - (group_share / 2.0)) + (wide(rowOrdinal(f, s)) * part);
+    end;
+
+    generic [R: Region]
+    function barRight(f: &[Figure, R], s: Index, c: Index): Float64 is
+        if f->stacked then
+            return wide(c) + (group_share / 2.0);
+        end if;
+        let m: Index := rowCount(f);
+        return barLeft(f, s, c) + (group_share / wide(m));
+    end;
+
+    -- A row of bars over the categories; the value of each, NaN for none.
+    -- A row of values without categories set gives as many categories as it
+    -- has values.  A row shorter than the categories leaves the rest
+    -- without a bar, a longer one is cut.  The width stays 0: the bars of a
+    -- group share the group by their count when they are drawn.
+    generic [R: Region, S: Region]
+    function addBars(f: &![Figure, R], values: &[NdArray[Float64], S], color: Nat32): Unit is
+        if f->categoryCount = 0 then
+            f->categoryCount := count(values);
+        end if;
+        let start: Index := pointCount(&~f);
+        var n: Index := count(values);
+        if n > f->categoryCount then
+            n := f->categoryCount;
+        end if;
+        var i: Index := 0;
+        while i < n do
+            pushX(&~f, wide(i));
+            pushY(&~f, flatGet(values, i));
+            i := i + 1;
+        end while;
+        addSeries(&~f, kind_category_bar, color, start, n, 0.0);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function setStacked(f: &![Figure, R], stacked: Bool): Unit is
+        f->stacked := stacked;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function setHorizontal(f: &![Figure, R], horizontal: Bool): Unit is
+        f->horizontal := horizontal;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function setColors(f: &![Figure, R], ground: Nat32, ink: Nat32): Unit is
+        f->ground := ground;
+        f->ink := ink;
+        return nil;
+    end;
+
+    -- Whether the bars lie on their side: only with the categories and
+    -- every series from addBars.  A pie and a heatmap name their categories
+    -- without writing a kind, and a figure without a series writes none, so
+    -- none of them lies: the drawing of each stays as it was.
+    generic [R: Region]
+    function horizontalOf(f: &[Figure, R]): Bool is
+        if (not f->horizontal) or (f->categoryCount = 0) then
+            return false;
+        end if;
+        if f->pie or (f->heatRows > 0) or (length(&(f->kinds)) = 0) then
+            return false;
+        end if;
+        var s: Index := 0;
+        while s < length(&(f->kinds)) do
+            if nth(&(f->kinds), s) /= kind_category_bar then
+                return false;
+            end if;
+            s := s + 1;
+        end while;
+        return true;
+    end;
+
+    -- A filled area under the values, one value for each category or over
+    -- x = 0, 1, 2 and so on; a NaN breaks it into parts.
+    generic [R: Region, S: Region]
+    function addArea(f: &![Figure, R], values: &[NdArray[Float64], S], color: Nat32): Unit is
+        let start: Index := pointCount(&~f);
+        var n: Index := count(values);
+        if (f->categoryCount > 0) and (n > f->categoryCount) then
+            n := f->categoryCount;
+        end if;
+        var i: Index := 0;
+        while i < n do
+            pushX(&~f, wide(i));
+            pushY(&~f, flatGet(values, i));
+            i := i + 1;
+        end while;
+        addSeries(&~f, kind_area, color, start, n, 0.0);
+        return nil;
+    end;
+
+    -- The base of area row s at index c: zero, or stacked the sum of the
+    -- area rows before it.
+    generic [R: Region]
+    function areaBase(f: &[Figure, R], s: Index, c: Index): Float64 is
+        if not f->stacked then
+            return 0.0;
+        end if;
+        var total: Float64 := 0.0;
+        var r: Index := 0;
+        while r < s do
+            if nth(&(f->kinds), r) = kind_area then
+                let v: Float64 := rowValue(f, r, c);
+                if isFinite(v) then
+                    total := total + v;
+                end if;
+            end if;
+            r := r + 1;
+        end while;
+        return total;
+    end;
+
+    generic [R: Region, S: Region]
+    function setLegend(f: &![Figure, R], names: Span[Nat8, S]): Unit is
+        replaceText(&!(f->legend), names);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function setDark(f: &![Figure, R], dark: Bool): Unit is
+        f->dark := dark;
+        return nil;
+    end;
+
+    -- A pie of the values in the colours of the span, in place of the axes.
+    generic [R: Region, S: Region, C: Region]
+    function setPie(f: &![Figure, R], values: &[NdArray[Float64], S], colors: Span[Nat32, C]): Unit is
+        f->pie := true;
+        replacePieValues(&~f, values);
+        replacePieColors(&~f, colors);
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function replacePieValues(f: &![Figure, R], values: &[NdArray[Float64], S]): Unit is
+        fillPieValues(&!(f->pieValues), values);
+        return nil;
+    end;
+
+    generic [R: Region, C: Region]
+    function replacePieColors(f: &![Figure, R], colors: Span[Nat32, C]): Unit is
+        fillPieColors(&!(f->pieColors), colors);
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function fillPieValues(b: &![Buffer[Float64], R], values: &[NdArray[Float64], S]): Unit is
+        while lengthMut(&~b) > 0 do
+            let dropped: Float64 := removeLast(&~b);
+        end while;
+        var i: Index := 0;
+        while i < count(values) do
+            insertBack(&~b, flatGet(values, i));
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region, C: Region]
+    function fillPieColors(b: &![Buffer[Nat32], R], colors: Span[Nat32, C]): Unit is
+        while lengthMut(&~b) > 0 do
+            let dropped: Nat32 := removeLast(&~b);
+        end while;
+        var i: Index := 0;
+        while i < spanLength(colors) do
+            insertBack(&~b, colors[i]);
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Whether the value is drawn as a slice: finite and above zero.
+    function pieDraws(v: Float64): Bool is
+        return isFinite(v) and (v > 0.0);
+    end;
+
+    -- The count of the drawn slices.
+    generic [R: Region]
+    function pieDrawnCount(f: &[Figure, R]): Index is
+        var n: Index := 0;
+        var i: Index := 0;
+        while i < length(&(f->pieValues)) do
+            if pieDraws(nth(&(f->pieValues), i)) then
+                n := n + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return n;
+    end;
+
+    -- The place of the k-th drawn value among the values; 0 when there is none.
+    generic [R: Region]
+    function pieValueIndex(f: &[Figure, R], k: Index): Index is
+        var seen: Index := 0;
+        var i: Index := 0;
+        while i < length(&(f->pieValues)) do
+            if pieDraws(nth(&(f->pieValues), i)) then
+                if seen = k then
+                    return i;
+                end if;
+                seen := seen + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return 0;
+    end;
+
+    generic [R: Region]
+    function pieValueAt(f: &[Figure, R], k: Index): Float64 is
+        return nth(&(f->pieValues), pieValueIndex(f, k));
+    end;
+
+    -- The colour of drawn slice k: the colours repeat over the values, so the
+    -- value's own place in the row picks its colour.
+    generic [R: Region]
+    function pieColorAt(f: &[Figure, R], k: Index): Nat32 is
+        let count: Index := length(&(f->pieColors));
+        if count = 0 then
+            return 0;
+        end if;
+        return nth(&(f->pieColors), rem(pieValueIndex(f, k), count));
+    end;
+
+    -- The sum of the drawn values, 0 without any.
+    generic [R: Region]
+    function pieTotal(f: &[Figure, R]): Float64 is
+        var total: Float64 := 0.0;
+        var i: Index := 0;
+        while i < length(&(f->pieValues)) do
+            let v: Float64 := nth(&(f->pieValues), i);
+            if pieDraws(v) then
+                total := total + v;
+            end if;
+            i := i + 1;
+        end while;
+        return total;
+    end;
+
+    -- The largest drawn value, 0 without any: the divisor that lets the
+    -- shares of a row of huge values be summed without overflowing.
+    generic [R: Region]
+    function piePeak(f: &[Figure, R]): Float64 is
+        var peak: Float64 := 0.0;
+        var k: Index := 0;
+        while k < pieDrawnCount(f) do
+            let v: Float64 := pieValueAt(f, k);
+            if v > peak then
+                peak := v;
+            end if;
+            k := k + 1;
+        end while;
+        return peak;
+    end;
+
+    -- The sum of the drawn values divided by the largest, 0 without any:
+    -- the same shares as pieTotal gives, but it cannot overflow, since each
+    -- term is at most one.
+    generic [R: Region]
+    function pieScaledTotal(f: &[Figure, R], peak: Float64): Float64 is
+        if not (peak > 0.0) then
+            return 0.0;
+        end if;
+        var total: Float64 := 0.0;
+        var k: Index := 0;
+        while k < pieDrawnCount(f) do
+            total := total + (pieValueAt(f, k) / peak);
+            k := k + 1;
+        end while;
+        return total;
+    end;
+
+    -- The end of each drawn slice as an angle from the top clockwise, the
+    -- last one a full turn; the caller gives the buffer back with destroyFree.
+    -- The direct sum keeps the usual figures as they were; a sum that
+    -- overflows a double falls back to the shares divided by the largest
+    -- value, which keeps every slice's part and writes no NaN.
+    generic [R: Region]
+    function pieEnds(f: &[Figure, R], total: Float64): Buffer[Float64] is
+        var ends: Buffer[Float64] := allocateEmpty();
+        let count: Index := pieDrawnCount(f);
+        let overflowed: Bool := not (isFinite(total) and (total > 0.0));
+        var peak: Float64 := 0.0;
+        var scaled_total: Float64 := 0.0;
+        if overflowed then
+            peak := piePeak(f);
+            scaled_total := pieScaledTotal(f, peak);
+            if not (scaled_total > 0.0) then
+                scaled_total := 1.0;
+            end if;
+        end if;
+        var sum: Float64 := 0.0;
+        var k: Index := 0;
+        while k < count do
+            if overflowed then
+                sum := sum + (pieValueAt(f, k) / peak);
+            else
+                sum := sum + pieValueAt(f, k);
+            end if;
+            if (k + 1) = count then
+                insertBack(&!ends, 2.0 * pi());
+            else if overflowed then
+                insertBack(&!ends, (sum / scaled_total) * (2.0 * pi()));
+            else
+                insertBack(&!ends, (sum / total) * (2.0 * pi()));
+            end if;
+            k := k + 1;
+        end while;
+        return ends;
+    end;
+
+    -- The start of drawn slice k: the top for the first, the end of the one before.
+    generic [R: Region]
+    function pieStart(ends: &[Buffer[Float64], R], k: Index): Float64 is
+        if k = 0 then
+            return 0.0;
+        end if;
+        return nth(ends, k - 1);
+    end;
+
+    -- The radius of the pie: the smaller side of the plot, less the gap.
+    -- A plot too small for the gap keeps a quarter of its shorter side as
+    -- the gap, so the radius never turns negative on a legal figure.
+    function pieRadius(fr: Frame): Float64 is
+        var shorter: Float64 := fr.plotWidth;
+        if fr.plotHeight < shorter then
+            shorter := fr.plotHeight;
+        end if;
+        if shorter < 0.0 then
+            shorter := 0.0;
+        end if;
+        var gap: Float64 := pie_gap;
+        if (shorter / 2.0) <= gap then
+            gap := shorter / 4.0;
+        end if;
+        return (shorter / 2.0) - gap;
+    end;
+
+    generic [R: Region, S: Region]
+    function setHeatmap(f: &![Figure, R], matrix: &[NdArray[Float64], S]): Unit is
+        let rows: Index := dimension(matrix, 0);
+        let cols: Index := dimension(matrix, 1);
+        replaceHeat(&~f, matrix);
+        f->heatRows := rows;
+        f->heatCols := cols;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function replaceHeat(f: &![Figure, R], matrix: &[NdArray[Float64], S]): Unit is
+        fillHeat(&!(f->heat), matrix);
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function fillHeat(b: &![Buffer[Float64], R], matrix: &[NdArray[Float64], S]): Unit is
+        while lengthMut(&~b) > 0 do
+            let dropped: Float64 := removeLast(&~b);
+        end while;
+        var i: Index := 0;
+        while i < count(matrix) do
+            insertBack(&~b, flatGet(matrix, i));
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    function wide(n: Index): Float64 is
+        case toFloat64(n) of
+            when Some(value as w: Float64) do
+                return w;
+            when None do
+                abort("Mirco.Yompi: a count that is no Float64");
+        end case;
+    end;
+
+    function float(n: Int64): Float64 is
+        case toFloat64(n) of
+            when Some(value as w: Float64) do
+                return w;
+            when None do
+                abort("Mirco.Yompi: a count that is no Float64");
+        end case;
+    end;
+
+    -- The ranges of the axes and the place of the plot in the figure.
+    record Frame: Free is
+        xLow: Float64;
+        xHigh: Float64;
+        yLow: Float64;
+        yHigh: Float64;
+        left: Float64;
+        top: Float64;
+        plotWidth: Float64;
+        plotHeight: Float64;
+        legendHeight: Float64;
+        legendRows: Index;
+    end;
+
+    -- Every finite point of every series, the bars with their width and
+    -- from 0 up, the rows of the categories or the cells of the heatmap; a
+    -- margin of a twentieth on each side for points, none for bars, rows
+    -- and cells.
+    generic [R: Region]
+    function frameOf(f: &[Figure, R]): Frame is
+        var x_low: Float64 := 0.0;
+        var x_high: Float64 := 1.0;
+        var y_low: Float64 := 0.0;
+        var y_high: Float64 := 1.0;
+        var seen: Bool := false;
+        var padded: Bool := false;
+        if f->heatRows > 0 then
+            x_high := wide(f->heatCols);
+            y_high := wide(f->heatRows);
+            seen := true;
+        end if;
+        -- The categories span half a group past the first and the last
+        -- centre, and the axis of y holds zero and the sums of the rows.
+        if f->categoryCount > 0 then
+            x_low := 0.0 - 0.5;
+            x_high := wide(f->categoryCount) - 0.5;
+            y_low := 0.0;
+            y_high := 0.0;
+            seen := true;
+            var c: Index := 0;
+            while c < f->categoryCount do
+                if f->stacked then
+                    let up: Float64 := positiveSum(f, c);
+                    let down: Float64 := negativeSum(f, c);
+                    if (0.0 - down) < y_low then
+                        y_low := 0.0 - down;
+                    end if;
+                    if up > y_high then
+                        y_high := up;
+                    end if;
+                else
+                    var r: Index := 0;
+                    while r < length(&(f->kinds)) do
+                        if (nth(&(f->kinds), r) = kind_category_bar) and (c < nth(&(f->counts), r)) then
+                            let v: Float64 := nth(&(f->ys), nth(&(f->starts), r) + c);
+                            if isFinite(v) then
+                                if v < y_low then
+                                    y_low := v;
+                                end if;
+                                if v > y_high then
+                                    y_high := v;
+                                end if;
+                            end if;
+                        end if;
+                        r := r + 1;
+                    end while;
+                end if;
+                c := c + 1;
+            end while;
+        end if;
+        let n: Index := length(&(f->kinds));
+        var s: Index := 0;
+        while s < n do
+            let kind: Nat8 := nth(&(f->kinds), s);
+            let start: Index := nth(&(f->starts), s);
+            let w: Float64 := nth(&(f->widths), s);
+            var i: Index := 0;
+            if kind = kind_area then
+                while i < nth(&(f->counts), s) do
+                    let x: Float64 := nth(&(f->xs), start + i);
+                    let y: Float64 := nth(&(f->ys), start + i);
+                    if isFinite(x) and isFinite(y) then
+                        let base: Float64 := areaBase(f, s, i);
+                        if (not seen) or ((x - area_half) < x_low) then
+                            x_low := x - area_half;
+                        end if;
+                        if (not seen) or ((x + area_half) > x_high) then
+                            x_high := x + area_half;
+                        end if;
+                        if (not seen) or (base < y_low) then
+                            y_low := base;
+                        end if;
+                        if (not seen) or (base > y_high) then
+                            y_high := base;
+                        end if;
+                        if (base + y) > y_high then
+                            y_high := base + y;
+                        end if;
+                        if (base + y) < y_low then
+                            y_low := base + y;
+                        end if;
+                        seen := true;
+                    end if;
+                    i := i + 1;
+                end while;
+            else if kind /= kind_category_bar then
+                while i < nth(&(f->counts), s) do
+                    let x: Float64 := nth(&(f->xs), start + i);
+                    let y: Float64 := nth(&(f->ys), start + i);
+                    if isFinite(x) and isFinite(y) then
+                        var x1: Float64 := x;
+                        var y0: Float64 := y;
+                        if kind = kind_bar then
+                            x1 := x + w;
+                            y0 := 0.0;
+                        else
+                            padded := true;
+                        end if;
+                        if (not seen) or (x < x_low) then
+                            x_low := x;
+                        end if;
+                        if (not seen) or (x1 > x_high) then
+                            x_high := x1;
+                        end if;
+                        if (not seen) or (y0 < y_low) then
+                            y_low := y0;
+                        end if;
+                        if (not seen) or (y > y_high) then
+                            y_high := y;
+                        end if;
+                        if y0 < y_low then
+                            y_low := y0;
+                        end if;
+                        if y > y_high then
+                            y_high := y;
+                        end if;
+                        seen := true;
+                    end if;
+                    i := i + 1;
+                end while;
+            end if;
+            s := s + 1;
+        end while;
+        if not (x_high > x_low) then
+            x_low := x_low - 0.5;
+            x_high := x_high + 0.5;
+        end if;
+        if not (y_high > y_low) then
+            y_low := y_low - 0.5;
+            y_high := y_high + 0.5;
+        end if;
+        if padded then
+            let dx: Float64 := (x_high - x_low) / 20.0;
+            let dy: Float64 := (y_high - y_low) / 20.0;
+            x_low := x_low - dx;
+            x_high := x_high + dx;
+            y_low := y_low - dy;
+            y_high := y_high + dy;
+        end if;
+        -- A bar figure on its side runs its values along x and its categories
+        -- along y; the first category is at the bottom.
+        if horizontalOf(f) then
+            let values_low: Float64 := y_low;
+            let values_high: Float64 := y_high;
+            x_low := values_low;
+            x_high := values_high;
+            y_low := 0.0 - 0.5;
+            y_high := wide(f->categoryCount) - 0.5;
+        end if;
+        var left: Float64 := margin_left;
+        if horizontalOf(f) then
+            left := nameMargin(f);
+        end if;
+        let plot_width: Float64 := (wide(f->width) - left) - margin_right;
+        var legend_height: Float64 := legendHeight(f, plot_width, false);
+        var legend_rows: Index := legendRowsThatFit(f, plot_width, false);
+        if f->pie then
+            legend_height := pieLegendHeight(f, plot_width, false);
+            legend_rows := pieLegendRowsThatFit(f, plot_width, false);
+        end if;
+        return Frame(xLow => x_low, xHigh => x_high, yLow => y_low, yHigh => y_high, left => left, top => margin_top,
+            plotWidth => plot_width, plotHeight => ((wide(f->height) - margin_top) - margin_bottom) - legend_height,
+            legendHeight => legend_height, legendRows => legend_rows);
+    end;
+
+    function pixelX(fr: Frame, x: Float64): Float64 is
+        return fr.left + (((x - fr.xLow) / (fr.xHigh - fr.xLow)) * fr.plotWidth);
+    end;
+
+    function pixelY(fr: Frame, y: Float64): Float64 is
+        return (fr.top + fr.plotHeight) - (((y - fr.yLow) / (fr.yHigh - fr.yLow)) * fr.plotHeight);
+    end;
+
+    -- The step of the ticks between low and high: about five of them, a
+    -- multiple of 1, 2 or 5 times 10 to the power exponent.
+    record Step: Free is
+        multiple: Int64;
+        exponent: Int64;
+    end;
+
+    function stepOf(low: Float64, high: Float64): Step is
+        let raw: Float64 := (high - low) / 5.0;
+        let e: Float64 := floor(logarithm10(raw));
+        let fraction: Float64 := raw / power(10.0, e);
+        var m: Int64 := 10;
+        if fraction < 1.5 then
+            m := 1;
+        else if fraction < 3.5 then
+            m := 2;
+        else if fraction < 7.5 then
+            m := 5;
+        end if;
+        var exponent: Int64 := 0;
+        case toInt64(e) of
+            when Some(value as x: Int64) do
+                exponent := x;
+            when None do
+                exponent := 0;
+        end case;
+        if m = 10 then
+            return Step(multiple => 1, exponent => exponent + 1);
+        end if;
+        return Step(multiple => m, exponent => exponent);
+    end;
+
+    function stepValue(s: Step): Float64 is
+        return float(s.multiple) * power(10.0, float(s.exponent));
+    end;
+
+    function toWhole(x: Float64): Int64 is
+        case toInt64(x) of
+            when Some(value as v: Int64) do
+                return v;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- The digits of k times 10 to the power e, written without an exponent.
+    generic [R: Region]
+    function writeTick(b: &![StringBuilder, R], k: Int64, e: Int64): Unit is
+        if k = 0 then
+            writeByte(&~b, 48);
+            return nil;
+        end if;
+        var digits: Buffer[Nat8] := allocateEmpty();
+        var rest: Int64 := k;
+        if rest < 0 then
+            writeByte(&~b, 45);
+            rest := 0 - rest;
+        end if;
+        while rest > 0 do
+            insertBack(&!digits, digitOf(rem(rest, 10)));
+            rest := rest / 10;
+        end while;
+        var zeros: Int64 := e;
+        if e < 0 then
+            zeros := 0;
+        end if;
+        var point: Int64 := 0 - e;
+        if point < 0 then
+            point := 0;
+        end if;
+        while toIndexOf(point) >= length(&digits) do
+            insertBack(&!digits, 48);
+        end while;
+        var last: Index := 0;
+        while (last < toIndexOf(point)) and (nthMut(&!digits, last) = 48) do
+            last := last + 1;
+        end while;
+        var i: Index := length(&digits);
+        while i > 0 do
+            i := i - 1;
+            if (i < toIndexOf(point)) and (i < last) then
+                i := 0;
+            else
+                if (i + 1) = toIndexOf(point) then
+                    writeByte(&~b, 46);
+                end if;
+                writeByte(&~b, nthMut(&!digits, i));
+            end if;
+        end while;
+        var z: Int64 := 0;
+        while z < zeros do
+            writeByte(&~b, 48);
+            z := z + 1;
+        end while;
+        destroyFree(digits);
+        return nil;
+    end;
+
+    function toIndexOf(v: Int64): Index is
+        case toIndex(v) of
+            when Some(value as i: Index) do
+                return i;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function digitOf(d: Int64): Nat8 is
+        case toNat8(d + 48) of
+            when Some(value as b: Nat8) do
+                return b;
+            when None do
+                return 48;
+        end case;
+    end;
+
+    -- A coordinate with two decimals.
+    generic [R: Region]
+    function writeNumber(b: &![StringBuilder, R], x: Float64): Unit is
+        let rounded: Float64 := floor((x * 100.0) + 0.5) / 100.0;
+        let text: String := formatFloat64(rounded);
+        writeString(&~b, asSpan(&text));
+        destroyString(text);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function writeIndex(b: &![StringBuilder, R], n: Index): Unit is
+        writeNumber(&~b, wide(n));
+        return nil;
+    end;
+
+    function hexDigit(d: Nat32): Nat8 is
+        case toNat8(d) of
+            when Some(value as v: Nat8) do
+                if v < 10 then
+                    return v + 48;
+                end if;
+                return v + 87;
+            when None do
+                return 48;
+        end case;
+    end;
+
+    generic [R: Region]
+    function writeColor(b: &![StringBuilder, R], color: Nat32): Unit is
+        writeByte(&~b, 35);
+        var shift: Nat32 := 1048576;
+        while shift > 0 do
+            writeByte(&~b, hexDigit(rem(color / shift, 16)));
+            shift := shift / 16;
+        end while;
+        return nil;
+    end;
+
+    -- Text in XML: the ampersand, the angle brackets and the apostrophe
+    -- written as references.
+    generic [R: Region, S: Region]
+    function writeEscaped(b: &![StringBuilder, R], text: &[Buffer[Nat8], S]): Unit is
+        writeEscapedSpan(&~b, wholeSpan(text));
+        return nil;
+    end;
+
+    -- Text in XML from a span: the ampersand, the angle brackets and the
+    -- apostrophe written as references.
+    generic [R: Region, S: Region]
+    function writeEscapedSpan(b: &![StringBuilder, R], text: Span[Nat8, S]): Unit is
+        var i: Index := 0;
+        while i < spanLength(text) do
+            let c: Nat8 := text[i];
+            if c = 38 then
+                writeString(&~b, "&amp;");
+            else if c = 60 then
+                writeString(&~b, "&lt;");
+            else if c = 62 then
+                writeString(&~b, "&gt;");
+            else if c = 39 then
+                writeString(&~b, "&apos;");
+            else
+                writeByte(&~b, c);
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    -- A colour from dark blue over teal and green to yellow for t from 0
+    -- to 1, in five stops; grey for a NaN.
+    function heatColor(t: Float64): Nat32 is
+        if t /= t then
+            return 13421772;
+        end if;
+        var u: Float64 := t;
+        if u < 0.0 then
+            u := 0.0;
+        end if;
+        if u > 1.0 then
+            u := 1.0;
+        end if;
+        let p: Float64 := u * 4.0;
+        var k: Index := 0;
+        while ((wide(k) + 1.0) <= p) and (k < 3) do
+            k := k + 1;
+        end while;
+        let f: Float64 := p - wide(k);
+        let r: Float64 := mix(stopRed(k), stopRed(k + 1), f);
+        let g: Float64 := mix(stopGreen(k), stopGreen(k + 1), f);
+        let bl: Float64 := mix(stopBlue(k), stopBlue(k + 1), f);
+        return (channel(r) * 65536) + (channel(g) * 256) + channel(bl);
+    end;
+
+    function mix(a: Float64, b: Float64, f: Float64): Float64 is
+        return a + ((b - a) * f);
+    end;
+
+    function channel(v: Float64): Nat32 is
+        case toNat32(floor(v + 0.5)) of
+            when Some(value as c: Nat32) do
+                if c > 255 then
+                    return 255;
+                end if;
+                return c;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    function stopRed(k: Index): Float64 is
+        if k = 0 then
+            return 68.0;
+        else if k = 1 then
+            return 59.0;
+        else if k = 2 then
+            return 33.0;
+        else if k = 3 then
+            return 94.0;
+        end if;
+        return 253.0;
+    end;
+
+    function stopGreen(k: Index): Float64 is
+        if k = 0 then
+            return 1.0;
+        else if k = 1 then
+            return 82.0;
+        else if k = 2 then
+            return 145.0;
+        else if k = 3 then
+            return 201.0;
+        end if;
+        return 231.0;
+    end;
+
+    function stopBlue(k: Index): Float64 is
+        if k = 0 then
+            return 84.0;
+        else if k = 1 then
+            return 139.0;
+        else if k = 2 then
+            return 140.0;
+        else if k = 3 then
+            return 98.0;
+        end if;
+        return 37.0;
+    end;
+
+    -- The smallest and the largest finite value of the heatmap.
+    record Spread: Free is
+        low: Float64;
+        high: Float64;
+    end;
+
+    generic [R: Region]
+    function heatSpread(f: &[Figure, R]): Spread is
+        var low: Float64 := 0.0;
+        var high: Float64 := 0.0;
+        var seen: Bool := false;
+        var i: Index := 0;
+        while i < length(&(f->heat)) do
+            let v: Float64 := nth(&(f->heat), i);
+            if isFinite(v) then
+                if (not seen) or (v < low) then
+                    low := v;
+                end if;
+                if (not seen) or (v > high) then
+                    high := v;
+                end if;
+                seen := true;
+            end if;
+            i := i + 1;
+        end while;
+        if not (high > low) then
+            high := low + 1.0;
+        end if;
+        return Spread(low => low, high => high);
+    end;
+
+    generic [R: Region]
+    function svgRect(b: &![StringBuilder, R], x: Float64, y: Float64, w: Float64, h: Float64, color: Nat32): Unit is
+        writeString(&~b, "<rect x='");
+        writeNumber(&~b, x);
+        writeString(&~b, "' y='");
+        writeNumber(&~b, y);
+        writeString(&~b, "' width='");
+        writeNumber(&~b, w);
+        writeString(&~b, "' height='");
+        writeNumber(&~b, h);
+        writeString(&~b, "' fill='");
+        writeColor(&~b, color);
+        writeString(&~b, "'/>\n");
+        return nil;
+    end;
+
+    -- A point of a path: the two coordinates, two decimals each.
+    generic [R: Region]
+    function svgPoint(b: &![StringBuilder, R], x: Float64, y: Float64): Unit is
+        writeNumber(&~b, x);
+        writeByte(&~b, 44);
+        writeNumber(&~b, y);
+        return nil;
+    end;
+
+    generic [R: Region]
+    function svgLine(b: &![StringBuilder, R], x1: Float64, y1: Float64, x2: Float64, y2: Float64, color: Nat32): Unit is
+        writeString(&~b, "<line x1='");
+        writeNumber(&~b, x1);
+        writeString(&~b, "' y1='");
+        writeNumber(&~b, y1);
+        writeString(&~b, "' x2='");
+        writeNumber(&~b, x2);
+        writeString(&~b, "' y2='");
+        writeNumber(&~b, y2);
+        writeString(&~b, "' stroke='");
+        writeColor(&~b, color);
+        writeString(&~b, "'/>\n");
+        return nil;
+    end;
+
+    -- The start of a text element.  A colour other than black is written as
+    -- the fill of the text; black is left out, as the svg draws the text in
+    -- it then.
+    generic [R: Region]
+    function svgTextStart(b: &![StringBuilder, R], x: Float64, y: Float64, size: Index, anchor: Span[Nat8, Static], color: Nat32): Unit is
+        writeString(&~b, "<text x='");
+        writeNumber(&~b, x);
+        writeString(&~b, "' y='");
+        writeNumber(&~b, y);
+        writeString(&~b, "' font-family='sans-serif' font-size='");
+        writeIndex(&~b, size);
+        writeString(&~b, "' text-anchor='");
+        writeString(&~b, anchor);
+        if color /= 0 then
+            writeString(&~b, "' fill='");
+            writeColor(&~b, color);
+            writeString(&~b, "'>");
+        else
+            writeString(&~b, "'>");
+        end if;
+        return nil;
+    end;
+
+    -- A point of a path or a polygon, at the place of x and y in the plot.
+    generic [R: Region]
+    function svgPlace(b: &![StringBuilder, R], fr: Frame, x: Float64, y: Float64): Unit is
+        writeNumber(&~b, pixelX(fr, x));
+        writeByte(&~b, 44);
+        writeNumber(&~b, pixelY(fr, y));
+        return nil;
+    end;
+
+    -- The top of the area of row s at index k.
+    generic [R: Region]
+    function areaTop(f: &[Figure, R], s: Index, k: Index): Float64 is
+        return areaBase(f, s, k) + nth(&(f->ys), nth(&(f->starts), s) + k);
+    end;
+
+    -- One part of an area, the indices from first to final, closed down to
+    -- the base line: the upper edge in its order, the lower edge back.  The
+    -- part reaches half a step beside its ends, so that a part of a single
+    -- value keeps the width of its group.
+    generic [R: Region, S: Region]
+    function svgAreaPart(b: &![StringBuilder, R], f: &[Figure, S], fr: Frame, s: Index, first: Index, final: Index, color: Nat32): Unit is
+        let start: Index := nth(&(f->starts), s);
+        let x_first: Float64 := nth(&(f->xs), start + first);
+        let x_final: Float64 := nth(&(f->xs), start + final);
+        writeString(&~b, "<path d='M ");
+        svgPlace(&~b, fr, x_first - area_half, areaTop(f, s, first));
+        var k: Index := first;
+        while k <= final do
+            writeString(&~b, " L ");
+            svgPlace(&~b, fr, nth(&(f->xs), start + k), areaTop(f, s, k));
+            k := k + 1;
+        end while;
+        writeString(&~b, " L ");
+        svgPlace(&~b, fr, x_final + area_half, areaTop(f, s, final));
+        writeString(&~b, " L ");
+        svgPlace(&~b, fr, x_final + area_half, areaBase(f, s, final));
+        k := final + 1;
+        while k > first do
+            k := k - 1;
+            writeString(&~b, " L ");
+            svgPlace(&~b, fr, nth(&(f->xs), start + k), areaBase(f, s, k));
+        end while;
+        writeString(&~b, " L ");
+        svgPlace(&~b, fr, x_first - area_half, areaBase(f, s, first));
+        writeString(&~b, " Z' fill='");
+        writeColor(&~b, color);
+        writeString(&~b, "'/>\n");
+        return nil;
+    end;
+
+    -- An area of a row, broken into parts where its values are not finite.
+    generic [R: Region, S: Region]
+    function svgArea(b: &![StringBuilder, R], f: &[Figure, S], fr: Frame, s: Index): Unit is
+        let color: Nat32 := nth(&(f->colors), s);
+        let n: Index := nth(&(f->counts), s);
+        var i: Index := 0;
+        while i < n do
+            if not isFinite(nth(&(f->ys), nth(&(f->starts), s) + i)) then
+                i := i + 1;
+            else
+                var j: Index := i;
+                while (j < n) and isFinite(nth(&(f->ys), nth(&(f->starts), s) + j)) do
+                    j := j + 1;
+                end while;
+                svgAreaPart(&~b, f, fr, s, i, j - 1, color);
+                i := j;
+            end if;
+        end while;
+        return nil;
+    end;
+
+    -- Guide lines at the ticks of the values over the plot, in the grey the
+    -- dark figure gives them: across, or upright when the bars lie on their
+    -- side and the values run along x.
+    generic [R: Region]
+    function svgGrid(b: &![StringBuilder, R], fr: Frame, on_side: Bool): Unit is
+        var low: Float64 := fr.yLow;
+        var high: Float64 := fr.yHigh;
+        if on_side then
+            low := fr.xLow;
+            high := fr.xHigh;
+        end if;
+        let step: Step := stepOf(low, high);
+        let value: Float64 := stepValue(step);
+        var j: Int64 := toWhole(ceiling(low / value));
+        let last: Int64 := toWhole(floor(high / value));
+        while j <= last do
+            let v: Float64 := float(j) * value;
+            if on_side then
+                let x: Float64 := pixelX(fr, v);
+                svgLine(&~b, x, fr.top, x, fr.top + fr.plotHeight, dark_grid);
+            else
+                let y: Float64 := pixelY(fr, v);
+                svgLine(&~b, fr.left, y, fr.left + fr.plotWidth, y, dark_grid);
+            end if;
+            j := j + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The legend under the plot: a colour field and a name for each series,
+    -- a row of them as wide as the plot, broken into further rows when they
+    -- do not fit; never over the data, and never a name left out -- the frame
+    -- has the room for all of them or the figure was refused.
+    generic [R: Region, S: Region]
+    function svgLegend(b: &![StringBuilder, R], f: &[Figure, S], fr: Frame, ink: Nat32): Unit is
+        let lines: Index := legendLines(f);
+        if (lines = 0) or (fr.legendRows = 0) then
+            return nil;
+        end if;
+        let all: Span[Nat8, S] := wholeSpan(&(f->legend));
+        let top: Float64 := fr.top + fr.plotHeight + legend_top;
+        var row: Index := 0;
+        var used: Float64 := 0.0;
+        var s: Index := 0;
+        while s < lines do
+            if lineLength(&(f->legend), s) > 0 then
+                let w: Float64 := legendEntryWidth(f, s, false);
+                if (used > 0.0) and ((used + w) > fr.plotWidth) then
+                    row := row + 1;
+                    used := 0.0;
+                end if;
+                let x: Float64 := fr.left + used;
+                let y: Float64 := top + (wide(row) * legend_row);
+                svgRect(&~b, x, y + 1.0, legend_swatch, legend_swatch, nth(&(f->colors), s));
+                svgTextStart(&~b, x + legend_swatch + legend_gap, y + 9.0, 11, "start", ink);
+                writeEscapedSpan(&~b, spanPart(all, lineStart(&(f->legend), s), lineLength(&(f->legend), s)));
+                writeString(&~b, "</text>\n");
+                used := used + w;
+            end if;
+            s := s + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function svgHeat(b: &![StringBuilder, R], f: &[Figure, S], fr: Frame): Unit is
+        let spread: Spread := heatSpread(f);
+        var r: Index := 0;
+        while r < f->heatRows do
+            var c: Index := 0;
+            while c < f->heatCols do
+                let v: Float64 := nth(&(f->heat), (r * (f->heatCols)) + c);
+                let x0: Float64 := pixelX(fr, wide(c));
+                let x1: Float64 := pixelX(fr, wide(c + 1));
+                let y0: Float64 := pixelY(fr, wide((f->heatRows) - r));
+                let y1: Float64 := pixelY(fr, wide(((f->heatRows) - r) - 1));
+                svgRect(&~b, x0, y0, x1 - x0, y1 - y0, heatColor((v - spread.low) / (spread.high - spread.low)));
+                c := c + 1;
+            end while;
+            r := r + 1;
+        end while;
+        return nil;
+    end;
+
+    -- One bar of a row at category c: from the base the row starts from
+    -- to its value, or in the stacked figure from the sum of the row to the
+    -- sum with it; downward for a negative value.
+    generic [R: Region, S: Region]
+    function svgCategoryBar(b: &![StringBuilder, R], f: &[Figure, S], fr: Frame, s: Index, c: Index, color: Nat32): Unit is
+        let v: Float64 := nth(&(f->ys), nth(&(f->starts), s) + c);
+        if isFinite(v) then
+            let since: Float64 := barBase(f, s, c, v > 0.0);
+            if horizontalOf(f) then
+                -- On its side the value runs along x and the group along y.
+                let first: Float64 := pixelX(fr, since);
+                let second: Float64 := pixelX(fr, since + v);
+                let top: Float64 := pixelY(fr, barRight(f, s, c));
+                let bottom: Float64 := pixelY(fr, barLeft(f, s, c));
+                var left: Float64 := first;
+                var right: Float64 := second;
+                if second < first then
+                    left := second;
+                    right := first;
+                end if;
+                svgRect(&~b, left, top, right - left, bottom - top, color);
+            else
+                let x0: Float64 := pixelX(fr, barLeft(f, s, c));
+                let x1: Float64 := pixelX(fr, barRight(f, s, c));
+                let first: Float64 := pixelY(fr, since);
+                let second: Float64 := pixelY(fr, since + v);
+                var top: Float64 := first;
+                var bottom: Float64 := second;
+                if second < first then
+                    top := second;
+                    bottom := first;
+                end if;
+                svgRect(&~b, x0, top, x1 - x0, bottom - top, color);
+            end if;
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function svgSeries(b: &![StringBuilder, R], f: &[Figure, S], fr: Frame, s: Index): Unit is
+        let kind: Nat8 := nth(&(f->kinds), s);
+        let color: Nat32 := nth(&(f->colors), s);
+        let start: Index := nth(&(f->starts), s);
+        let n: Index := nth(&(f->counts), s);
+        let w: Float64 := nth(&(f->widths), s);
+        if kind = kind_area then
+            svgArea(&~b, f, fr, s);
+            return nil;
+        end if;
+        if kind = kind_line then
+            writeString(&~b, "<polyline fill='none' stroke-width='1.5' stroke='");
+            writeColor(&~b, color);
+            writeString(&~b, "' points='");
+        end if;
+        var i: Index := 0;
+        var first: Bool := true;
+        while i < n do
+            let x: Float64 := nth(&(f->xs), start + i);
+            let y: Float64 := nth(&(f->ys), start + i);
+            if isFinite(x) and isFinite(y) then
+                if kind = kind_line then
+                    if not first then
+                        writeByte(&~b, 32);
+                    end if;
+                    writeNumber(&~b, pixelX(fr, x));
+                    writeByte(&~b, 44);
+                    writeNumber(&~b, pixelY(fr, y));
+                    first := false;
+                else if kind = kind_scatter then
+                    writeString(&~b, "<circle cx='");
+                    writeNumber(&~b, pixelX(fr, x));
+                    writeString(&~b, "' cy='");
+                    writeNumber(&~b, pixelY(fr, y));
+                    writeString(&~b, "' r='3' fill='");
+                    writeColor(&~b, color);
+                    writeString(&~b, "'/>\n");
+                else if kind = kind_category_bar then
+                    svgCategoryBar(&~b, f, fr, s, i, color);
+                else
+                    let x0: Float64 := pixelX(fr, x);
+                    let x1: Float64 := pixelX(fr, x + w);
+                    let top: Float64 := pixelY(fr, y);
+                    let base: Float64 := pixelY(fr, 0.0);
+                    svgRect(&~b, x0, top, x1 - x0, base - top, color);
+                end if;
+            end if;
+            i := i + 1;
+        end while;
+        if kind = kind_line then
+            writeString(&~b, "'/>\n");
+        end if;
+        return nil;
+    end;
+
+    -- How many categories lie between two shown names: 1 when every name
+    -- fits its group, n when only every n-th does.  A name in the pixel
+    -- font is measured by its glyphs, one in the svg by an advance of six
+    -- pixels a byte at the size of the names.
+    generic [R: Region]
+    function nameStride(f: &[Figure, R], fr: Frame, pixel_font: Bool): Index is
+        if f->categoryCount = 0 then
+            return 1;
+        end if;
+        let group: Float64 := fr.plotWidth / wide(f->categoryCount);
+        var widest: Float64 := 0.0;
+        var c: Index := 0;
+        while c < f->categoryCount do
+            let w: Float64 := nameWidth(f, c, pixel_font);
+            if w > widest then
+                widest := w;
+            end if;
+            c := c + 1;
+        end while;
+        if (group <= 0.0) or (widest <= group) then
+            return 1;
+        end if;
+        let n: Float64 := ceiling(widest / group);
+        var stride: Index := 1;
+        case toInt64(n) of
+            when Some(value as v: Int64) do
+                if v > 1 then
+                    stride := toIndexOf(v);
+                end if;
+            when None do
+                stride := 1;
+        end case;
+        return stride;
+    end;
+
+    -- The width in pixels of the name of category c.
+    generic [R: Region]
+    function nameWidth(f: &[Figure, R], c: Index, pixel_font: Bool): Float64 is
+        let n: Index := nameLength(f, c);
+        if pixel_font then
+            return textWidth(n, 1);
+        end if;
+        return wide(n) * 6.0;
+    end;
+
+    -- How many characters the name of category c has: one per lead byte,
+    -- so an umlaut of two bytes counts one, not two.
+    generic [R: Region]
+    function nameChars(f: &[Figure, R], c: Index): Index is
+        let start: Index := nameStart(f, c);
+        let n: Index := nameLength(f, c);
+        var chars: Index := 0;
+        var i: Index := 0;
+        while i < n do
+            let b: Nat8 := nth(&(f->names), start + i);
+            if b < 128 then
+                chars := chars + 1;
+            else if b >= 192 then
+                chars := chars + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return chars;
+    end;
+
+    -- The widest name of the categories in characters.
+    generic [R: Region]
+    function widestNameChars(f: &[Figure, R]): Index is
+        var widest: Index := 0;
+        var x: Index := 0;
+        while x < f->categoryCount do
+            let w: Index := nameChars(f, x);
+            if w > widest then
+                widest := w;
+            end if;
+            x := x + 1;
+        end while;
+        return widest;
+    end;
+
+    -- The left margin of a figure on its side: the widest name at six
+    -- pixels a character and the gap, at least margin_left and at most 40
+    -- percent of the width.
+    generic [R: Region]
+    function nameMargin(f: &[Figure, R]): Float64 is
+        let wanted: Float64 := (wide(widestNameChars(f)) * name_advance) + name_gap;
+        let most: Float64 := wide(f->width) * name_share;
+        var left: Float64 := wanted;
+        if left < margin_left then
+            left := margin_left;
+        end if;
+        if left > most then
+            left := most;
+        end if;
+        return left;
+    end;
+
+    -- The room left of the axis for the name of category c: the left
+    -- margin less the gap to the axis.
+    generic [R: Region]
+    function nameRoom(f: &[Figure, R]): Float64 is
+        return nameMargin(f) - name_gap;
+    end;
+
+    -- How many categories lie between two shown names on the axis of y:
+    -- 1 when every name fits its group in height, n when only every n-th
+    -- does.
+    generic [R: Region]
+    function nameStrideSide(f: &[Figure, R], fr: Frame): Index is
+        if f->categoryCount = 0 then
+            return 1;
+        end if;
+        let group: Float64 := fr.plotHeight / wide(f->categoryCount);
+        if group >= name_line then
+            return 1;
+        end if;
+        let n: Float64 := ceiling(name_line / group);
+        var stride: Index := 1;
+        case toInt64(n) of
+            when Some(value as v: Int64) do
+                if v > 1 then
+                    stride := toIndexOf(v);
+                end if;
+            when None do
+                stride := 1;
+        end case;
+        return stride;
+    end;
+
+    -- The count of bytes the first chars characters of a name take, the
+    -- continuation bytes of the last of them included.
+    generic [R: Region]
+    function charsToBytes(text: Span[Nat8, R], chars: Index): Index is
+        var i: Index := 0;
+        var seen: Index := 0;
+        while (i < spanLength(text)) and (seen < chars) do
+            let b: Nat8 := text[i];
+            if (b < 128) or (b >= 192) then
+                seen := seen + 1;
+            end if;
+            i := i + 1;
+        end while;
+        while (i < spanLength(text)) and (text[i] >= 128) and (text[i] < 192) do
+            i := i + 1;
+        end while;
+        return i;
+    end;
+
+    -- The count of characters the first n bytes of a text hold: one per lead
+    -- byte, so an umlaut of two bytes counts one, not two.
+    generic [R: Region]
+    function bytesToChars(text: Span[Nat8, R], n: Index): Index is
+        var chars: Index := 0;
+        var i: Index := 0;
+        while (i < n) and (i < spanLength(text)) do
+            let b: Nat8 := text[i];
+            if (b < 128) or (b >= 192) then
+                chars := chars + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return chars;
+    end;
+
+    -- The name from start, n bytes, escaped, cut at a character boundary
+    -- to the room of room pixels and ended with "...".  Without the room,
+    -- whole.  The room is measured in characters, as the left margin is, so
+    -- a name of umlauts is cut no earlier than one of ASCII of the same
+    -- length.
+    generic [R: Region, S: Region]
+    function writeName(b: &![StringBuilder, R], text: Span[Nat8, S], start: Index, n: Index, room: Float64): Unit is
+        let part: Span[Nat8, S] := spanPart(text, start, n);
+        var fit: Index := n;
+        if (wide(bytesToChars(part, n)) * name_advance) > room then
+            let keep: Float64 := floor(room / name_advance) - 3.0;
+            if keep < 0.0 then
+                fit := 0;
+            else
+                fit := charsToBytes(part, toIndexOf(toWhole(keep)));
+            end if;
+        end if;
+        writeEscapedSpan(&~b, spanPart(text, start, fit));
+        if fit < n then
+            writeString(&~b, "...");
+        end if;
+        return nil;
+    end;
+
+    -- The axis of x over categories: a tick under the centre of each, and
+    -- the name of every n-th there.  A figure on its side shows its names
+    -- left of the axis of y instead: see svgCategorySide.
+    generic [R: Region, S: Region]
+    function svgCategoryAxis(b: &![StringBuilder, R], f: &[Figure, S], fr: Frame): Unit is
+        let y: Float64 := fr.top + fr.plotHeight;
+        let stride: Index := nameStride(f, fr, false);
+        let all: Span[Nat8, S] := wholeSpan(&(f->names));
+        var c: Index := 0;
+        while c < f->categoryCount do
+            let x: Float64 := pixelX(fr, wide(c));
+            svgLine(&~b, x, y, x, y + 5.0, inkOf(f));
+            if ((rem(c, stride)) = 0) and (nameLength(f, c) > 0) then
+                svgTextStart(&~b, x, y + 18.0, 11, "middle", inkOf(f));
+                writeEscapedSpan(&~b, spanPart(all, nameStart(f, c), nameLength(f, c)));
+                writeString(&~b, "</text>\n");
+            end if;
+            c := c + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The names of the categories left of the axis of y, right-aligned,
+    -- on the middle of their group; only every n-th when the groups are
+    -- too short for a line of text.  A name cut at a character boundary
+    -- ends with "..." and the room for it is inside the left margin.
+    generic [R: Region, S: Region]
+    function svgCategorySide(b: &![StringBuilder, R], f: &[Figure, S], fr: Frame): Unit is
+        let stride: Index := nameStrideSide(f, fr);
+        let all: Span[Nat8, S] := wholeSpan(&(f->names));
+        var c: Index := 0;
+        while c < f->categoryCount do
+            let y: Float64 := pixelY(fr, wide(c));
+            if ((rem(c, stride)) = 0) and (nameLength(f, c) > 0) then
+                svgTextStart(&~b, fr.left - name_gap, y + 4.0, 11, "end", inkOf(f));
+                writeName(&~b, all, nameStart(f, c), nameLength(f, c), nameRoom(f));
+                writeString(&~b, "</text>\n");
+            end if;
+            c := c + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The ticks of one axis: a short line and the number of each.  Under
+    -- the axis of x with categories stand their names instead; the
+    -- numbers of a figure on its side stand under the axis of x.
+    generic [R: Region, S: Region]
+    function svgTicks(b: &![StringBuilder, R], f: &[Figure, S], fr: Frame, horizontal: Bool, on_side: Bool): Unit is
+        if on_side and (f->categoryCount > 0) then
+            if not horizontal then
+                svgCategorySide(&~b, f, fr);
+                return nil;
+            end if;
+        else if horizontal and (f->categoryCount > 0) then
+            svgCategoryAxis(&~b, f, fr);
+            return nil;
+        end if;
+        var low: Float64 := fr.yLow;
+        var high: Float64 := fr.yHigh;
+        if horizontal then
+            low := fr.xLow;
+            high := fr.xHigh;
+        end if;
+        let step: Step := stepOf(low, high);
+        let value: Float64 := stepValue(step);
+        var k: Int64 := toWhole(ceiling(low / value));
+        let last: Int64 := toWhole(floor(high / value));
+        while k <= last do
+            let v: Float64 := float(k) * value;
+            if horizontal then
+                let x: Float64 := pixelX(fr, v);
+                let y: Float64 := fr.top + fr.plotHeight;
+                svgLine(&~b, x, y, x, y + 5.0, inkOf(f));
+                svgTextStart(&~b, x, y + 18.0, 11, "middle", inkOf(f));
+            else
+                let x: Float64 := fr.left;
+                let y: Float64 := pixelY(fr, v);
+                svgLine(&~b, x - 5.0, y, x, y, inkOf(f));
+                svgTextStart(&~b, x - 8.0, y + 4.0, 11, "end", inkOf(f));
+            end if;
+            writeTick(&~b, k * step.multiple, step.exponent);
+            writeString(&~b, "</text>\n");
+            k := k + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Whether the value v keeps a name in the legend of the pie: a zero does,
+    -- a NaN and a negative value do not, since neither is drawn.
+    function pieKeepsName(v: Float64): Bool is
+        return isFinite(v) and (v >= 0.0);
+    end;
+
+    -- The count of the values the legend of the pie keeps.
+    generic [R: Region]
+    function pieKeptCount(f: &[Figure, R]): Index is
+        var n: Index := 0;
+        var i: Index := 0;
+        while i < length(&(f->pieValues)) do
+            if pieKeepsName(nth(&(f->pieValues), i)) then
+                n := n + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return n;
+    end;
+
+    -- The count of the entries of the legend of the pie: the values it keeps,
+    -- at most one for each category, none without categories and none without
+    -- a drawn slice -- a figure of zeros shows only the title.
+    generic [R: Region]
+    function pieLegendEntries(f: &[Figure, R]): Index is
+        if (f->categoryCount = 0) or (pieDrawnCount(f) = 0) then
+            return 0;
+        end if;
+        return smaller(pieKeptCount(f), f->categoryCount);
+    end;
+
+    -- The count of the lines of the legend of the pie: its entries, none
+    -- without the names of setLegend and the categories of setCategories.
+    generic [R: Region]
+    function pieLegendLines(f: &[Figure, R]): Index is
+        if length(&(f->legend)) = 0 then
+            return 0;
+        end if;
+        return pieLegendEntries(f);
+    end;
+
+    -- The place in the row of the value of legend entry k; 0 when there is
+    -- none.
+    generic [R: Region]
+    function pieLegendValueIndex(f: &[Figure, R], k: Index): Index is
+        var seen: Index := 0;
+        var i: Index := 0;
+        while i < length(&(f->pieValues)) do
+            if pieKeepsName(nth(&(f->pieValues), i)) then
+                if seen = k then
+                    return i;
+                end if;
+                seen := seen + 1;
+            end if;
+            i := i + 1;
+        end while;
+        return 0;
+    end;
+
+    -- The colour of legend entry k: the colours repeat over the values, so the
+    -- value's own place in the row picks its colour, as in the slices.
+    generic [R: Region]
+    function pieLegendColorAt(f: &[Figure, R], k: Index): Nat32 is
+        let count: Index := length(&(f->pieColors));
+        if count = 0 then
+            return 0;
+        end if;
+        return nth(&(f->pieColors), rem(pieLegendValueIndex(f, k), count));
+    end;
+
+    -- The count of the bytes of the name of legend entry k, 0 without one.
+    generic [R: Region]
+    function pieNameLength(f: &[Figure, R], k: Index): Index is
+        let c: Index := pieLegendValueIndex(f, k);
+        if c >= f->categoryCount then
+            return 0;
+        end if;
+        return nameLength(f, c);
+    end;
+
+    -- The width of the field and name of legend entry k, with the space
+    -- after them.
+    generic [R: Region]
+    function pieEntryWidth(f: &[Figure, R], k: Index, pixel_font: Bool): Float64 is
+        let n: Index := pieNameLength(f, k);
+        if pixel_font then
+            return (legend_swatch + legend_gap) + textWidth(n, 1) + legend_space;
+        end if;
+        return (legend_swatch + legend_gap) + (wide(n) * 6.0) + legend_space;
+    end;
+
+    -- The count of the entries of the legend that carry a name.
+    generic [R: Region]
+    function pieNamedCount(f: &[Figure, R]): Index is
+        var n: Index := 0;
+        var k: Index := 0;
+        while k < pieLegendEntries(f) do
+            if pieNameLength(f, k) > 0 then
+                n := n + 1;
+            end if;
+            k := k + 1;
+        end while;
+        return n;
+    end;
+
+    -- The count of the rows the legend of the pie wraps into, none without
+    -- setLegend: the categories of setCategories are named only in a legend
+    -- that setLegend asks for, so without it no row is drawn or refused.
+    generic [R: Region]
+    function pieLegendRows(f: &[Figure, R], plot_width: Float64, pixel_font: Bool): Index is
+        let entries: Index := pieLegendEntries(f);
+        if (entries = 0) or (pieNamedCount(f) = 0) then
+            return 0;
+        end if;
+        if length(&(f->legend)) = 0 then
+            return 0;
+        end if;
+        var rows: Index := 0;
+        var used: Float64 := 0.0;
+        var k: Index := 0;
+        while k < entries do
+            let w: Float64 := pieEntryWidth(f, k, pixel_font);
+            if (rows = 0) or ((used > 0.0) and ((used + w) > plot_width)) then
+                rows := rows + 1;
+                used := 0.0;
+            end if;
+            used := used + w;
+            k := k + 1;
+        end while;
+        return rows;
+    end;
+
+    -- The rows of the legend of the pie, all of them, by the same rule as the
+    -- legend of the series: every name is shown, and a pie whose names do not
+    -- fit below the plot is refused instead of drawn without them.
+    generic [R: Region]
+    function pieLegendRowsThatFit(f: &[Figure, R], plot_width: Float64, pixel_font: Bool): Index is
+        let rows: Index := pieLegendRows(f, plot_width, pixel_font);
+        if rows = 0 then
+            return 0;
+        end if;
+        let room: Float64 := (wide(f->height) - margin_top) - margin_bottom;
+        let fits: Float64 := floor(((room - legend_top) - 1.0) / legend_row);
+        if not (fits >= 1.0) or (wide(rows) > fits) then
+            abort(legend_too_tall);
+        end if;
+        return rows;
+    end;
+
+    -- The room the legend of the pie takes below the plot, none without a
+    -- named slice.
+    generic [R: Region]
+    function pieLegendHeight(f: &[Figure, R], plot_width: Float64, pixel_font: Bool): Float64 is
+        let rows: Index := pieLegendRowsThatFit(f, plot_width, pixel_font);
+        if rows = 0 then
+            return 0.0;
+        end if;
+        return legend_top + (wide(rows) * legend_row);
+    end;
+
+    -- The angle of the pixel at dx, dy from the centre of the pie, from the
+    -- top clockwise, from 0 up to a full turn.
+    function pieAngle(dx: Float64, dy: Float64): Float64 is
+        var a: Float64 := arcTangent2(dx, 0.0 - dy);
+        if a < 0.0 then
+            a := a + (2.0 * pi());
+        end if;
+        return a;
+    end;
+
+    -- The drawn slice the angle a lies in; 0 when there is none.
+    generic [R: Region]
+    function pieSliceAt(ends: &[Buffer[Float64], R], a: Float64): Index is
+        var k: Index := 0;
+        while k < length(ends) do
+            if a < nth(ends, k) then
+                return k;
+            end if;
+            k := k + 1;
+        end while;
+        return 0;
+    end;
+
+    -- The point of the pie at the part f of the radius and the angle a from
+    -- the top clockwise.
+    function piePointX(fr: Frame, f: Float64, a: Float64): Float64 is
+        return (fr.left + (fr.plotWidth / 2.0)) + ((f * pieRadius(fr)) * sine(a));
+    end;
+
+    function piePointY(fr: Frame, f: Float64, a: Float64): Float64 is
+        return (fr.top + (fr.plotHeight / 2.0)) - ((f * pieRadius(fr)) * cosine(a));
+    end;
+
+    -- A coordinate as writeNumber writes it: two decimals.
+    function roundedNumber(x: Float64): Float64 is
+        return floor((x * 100.0) + 0.5) / 100.0;
+    end;
+
+    -- Whether two angles start and end the same drawn point, after the two
+    -- decimals of the svg: such an arc names one point twice and a renderer
+    -- drops it.
+    function samePiePoint(fr: Frame, since: Float64, until: Float64): Bool is
+        return (roundedNumber(piePointX(fr, 1.0, since)) = roundedNumber(piePointX(fr, 1.0, until)))
+            and (roundedNumber(piePointY(fr, 1.0, since)) = roundedNumber(piePointY(fr, 1.0, until)));
+    end;
+
+    -- The slices of the pie, from the top clockwise; a single slice is a
+    -- full circle.
+    generic [R: Region, S: Region]
+    function svgPie(b: &![StringBuilder, R], f: &[Figure, S], fr: Frame): Unit is
+        let drawn: Index := pieDrawnCount(f);
+        if drawn = 0 then
+            return nil;
+        end if;
+        let cx: Float64 := fr.left + (fr.plotWidth / 2.0);
+        let cy: Float64 := fr.top + (fr.plotHeight / 2.0);
+        let r: Float64 := pieRadius(fr);
+        if drawn = 1 then
+            writeString(&~b, "<circle cx='");
+            writeNumber(&~b, cx);
+            writeString(&~b, "' cy='");
+            writeNumber(&~b, cy);
+            writeString(&~b, "' r='");
+            writeNumber(&~b, r);
+            writeString(&~b, "' fill='");
+            writeColor(&~b, pieColorAt(f, 0));
+            writeString(&~b, "'/>\n");
+            return nil;
+        end if;
+        var ends: Buffer[Float64] := pieEnds(f, pieTotal(f));
+        let turn: Float64 := 2.0 * pi();
+        var cursor: Float64 := 0.0;
+        var k: Index := 0;
+        while k < drawn do
+            let since_true: Float64 := pieStart(&ends, k);
+            let until_true: Float64 := nth(&ends, k);
+            var since: Float64 := since_true;
+            if cursor > since then
+                since := cursor;
+            end if;
+            var until: Float64 := until_true;
+            if not (until > since) then
+                until := since;
+            end if;
+            -- A slice that rounds its start and its end to the same point is
+            -- dropped whole by a renderer; one device unit of arc keeps it
+            -- drawn, as the PNG draws it.  A nearly full turn is opened at
+            -- its end instead, so that it stays the large arc it is.
+            if r > 0.0 then
+                if samePiePoint(fr, since, until) then
+                    let least: Float64 := 1.0 / r;
+                    if (until - since) >= pi() then
+                        until := since + (turn - least);
+                    else
+                        until := since + least;
+                    end if;
+                    if until > turn then
+                        since := turn - least;
+                        until := turn;
+                    end if;
+                end if;
+            end if;
+            cursor := until;
+            writeString(&~b, "<path d='M ");
+            writeNumber(&~b, cx);
+            writeByte(&~b, 44);
+            writeNumber(&~b, cy);
+            writeString(&~b, " L ");
+            writeNumber(&~b, piePointX(fr, 1.0, since));
+            writeByte(&~b, 44);
+            writeNumber(&~b, piePointY(fr, 1.0, since));
+            writeString(&~b, " A ");
+            writeNumber(&~b, r);
+            writeByte(&~b, 44);
+            writeNumber(&~b, r);
+            writeString(&~b, " 0 ");
+            if (until - since) > pi() then
+                writeByte(&~b, 49);
+            else
+                writeByte(&~b, 48);
+            end if;
+            writeString(&~b, ",1 ");
+            writeNumber(&~b, piePointX(fr, 1.0, until));
+            writeByte(&~b, 44);
+            writeNumber(&~b, piePointY(fr, 1.0, until));
+            writeString(&~b, " Z' fill='");
+            writeColor(&~b, pieColorAt(f, k));
+            writeString(&~b, "'/>\n");
+            k := k + 1;
+        end while;
+        destroyFree(ends);
+        return nil;
+    end;
+
+    -- The legend of the pie: a colour field and the name of the category
+    -- for each entry, in rows under the plot; a zero value has its entry
+    -- although no slice is drawn for it.
+    generic [R: Region, S: Region]
+    function svgPieLegend(b: &![StringBuilder, R], f: &[Figure, S], fr: Frame, ink: Nat32): Unit is
+        let lines: Index := pieLegendLines(f);
+        if (lines = 0) or (fr.legendRows = 0) then
+            return nil;
+        end if;
+        let all: Span[Nat8, S] := wholeSpan(&(f->names));
+        let top: Float64 := fr.top + fr.plotHeight + legend_top;
+        var row: Index := 0;
+        var used: Float64 := 0.0;
+        var k: Index := 0;
+        while k < lines do
+            let w: Float64 := pieEntryWidth(f, k, false);
+            if (used > 0.0) and ((used + w) > fr.plotWidth) then
+                row := row + 1;
+                used := 0.0;
+            end if;
+            let x: Float64 := fr.left + used;
+            let y: Float64 := top + (wide(row) * legend_row);
+            svgRect(&~b, x, y + 1.0, legend_swatch, legend_swatch, pieLegendColorAt(f, k));
+            svgTextStart(&~b, x + legend_swatch + legend_gap, y + 9.0, 11, "start", ink);
+            let c: Index := pieLegendValueIndex(f, k);
+            writeEscapedSpan(&~b, spanPart(all, nameStart(f, c), nameLength(f, c)));
+            writeString(&~b, "</text>\n");
+            used := used + w;
+            k := k + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function renderSvg(f: &[Figure, R]): String is
+        let fr: Frame := frameOf(f);
+        let ink: Nat32 := inkOf(f);
+        var b: StringBuilder := makeStringBuilder();
+        writeString(&!b, "<svg xmlns='http://www.w3.org/2000/svg' width='");
+        writeIndex(&!b, f->width);
+        writeString(&!b, "' height='");
+        writeIndex(&!b, f->height);
+        writeString(&!b, "' viewBox='0 0 ");
+        writeIndex(&!b, f->width);
+        writeByte(&!b, 32);
+        writeIndex(&!b, f->height);
+        writeString(&!b, "'>\n");
+        svgRect(&!b, 0.0, 0.0, wide(f->width), wide(f->height), groundOf(f));
+        if f->pie then
+            svgPie(&!b, f, fr);
+            if length(&(f->title)) > 0 then
+                svgTextStart(&!b, wide(f->width) / 2.0, 24.0, 16, "middle", ink);
+                writeEscaped(&!b, &(f->title));
+                writeString(&!b, "</text>\n");
+            end if;
+            svgPieLegend(&!b, f, fr, ink);
+            writeString(&!b, "</svg>\n");
+            return finalize(b);
+        end if;
+        let on_side: Bool := horizontalOf(f);
+        if f->dark then
+            svgGrid(&!b, fr, on_side);
+        end if;
+        if f->heatRows > 0 then
+            svgHeat(&!b, f, fr);
+        end if;
+        var s: Index := 0;
+        while s < length(&(f->kinds)) do
+            svgSeries(&!b, f, fr, s);
+            s := s + 1;
+        end while;
+        let bottom: Float64 := fr.top + fr.plotHeight;
+        svgLine(&!b, fr.left, bottom, fr.left + fr.plotWidth, bottom, ink);
+        svgLine(&!b, fr.left, fr.top, fr.left, bottom, ink);
+        svgTicks(&!b, f, fr, true, on_side);
+        svgTicks(&!b, f, fr, false, on_side);
+        if length(&(f->title)) > 0 then
+            svgTextStart(&!b, wide(f->width) / 2.0, 24.0, 16, "middle", ink);
+            writeEscaped(&!b, &(f->title));
+            writeString(&!b, "</text>\n");
+        end if;
+        if length(&(f->xLabel)) > 0 then
+            svgTextStart(&!b, fr.left + (fr.plotWidth / 2.0), wide(f->height) - 12.0, 13, "middle", ink);
+            writeEscaped(&!b, &(f->xLabel));
+            writeString(&!b, "</text>\n");
+        end if;
+        if length(&(f->yLabel)) > 0 then
+            writeString(&!b, "<text transform='translate(18,");
+            writeNumber(&!b, fr.top + (fr.plotHeight / 2.0));
+            writeString(&!b, ") rotate(-90)' font-family='sans-serif' font-size='13' text-anchor='middle'");
+            if ink /= 0 then
+                writeString(&!b, " fill='");
+                writeColor(&!b, ink);
+                writeString(&!b, "'");
+            end if;
+            writeString(&!b, ">");
+            writeEscaped(&!b, &(f->yLabel));
+            writeString(&!b, "</text>\n");
+        end if;
+        svgLegend(&!b, f, fr, ink);
+        writeString(&!b, "</svg>\n");
+        return finalize(b);
+    end;
+
+    -- The canvas of the PNG image: three bytes for each pixel, row by row.
+    record Canvas: Free is
+        width: Index;
+        height: Index;
+    end;
+
+    function whole(v: Float64): Int64 is
+        return toWhole(floor(v + 0.5));
+    end;
+
+    -- The ground of the canvas: each of its three bytes one channel.
+    generic [R: Region]
+    function putGround(pixels: &![Buffer[Nat8], R], c: Canvas, ground: Nat32): Unit is
+        let red: Nat8 := byteOf(ground / 65536);
+        let green: Nat8 := byteOf(rem(ground / 256, 256));
+        let blue: Nat8 := byteOf(rem(ground, 256));
+        var i: Index := 0;
+        while i < (3 * (c.width * c.height)) do
+            storeNth(&~pixels, i, red);
+            storeNth(&~pixels, i + 1, green);
+            storeNth(&~pixels, i + 2, blue);
+            i := i + 3;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function plot(pixels: &![Buffer[Nat8], R], c: Canvas, x: Int64, y: Int64, color: Nat32): Unit is
+        if (x < 0) or (y < 0) then
+            return nil;
+        end if;
+        let xi: Index := toIndexOf(x);
+        let yi: Index := toIndexOf(y);
+        if (xi >= c.width) or (yi >= c.height) then
+            return nil;
+        end if;
+        let at: Index := 3 * ((yi * c.width) + xi);
+        storeNth(&~pixels, at, byteOf(color / 65536));
+        storeNth(&~pixels, at + 1, byteOf(rem(color / 256, 256)));
+        storeNth(&~pixels, at + 2, byteOf(rem(color, 256)));
+        return nil;
+    end;
+
+    function byteOf(v: Nat32): Nat8 is
+        case toNat8(v) of
+            when Some(value as b: Nat8) do
+                return b;
+            when None do
+                return 255;
+        end case;
+    end;
+
+    -- A line from one point to the other in as many steps as the longer of
+    -- its two extents has pixels.
+    generic [R: Region]
+    function drawLine(pixels: &![Buffer[Nat8], R], c: Canvas, x0: Float64, y0: Float64, x1: Float64, y1: Float64, color: Nat32): Unit is
+        var steps: Float64 := absolute(x1 - x0);
+        if absolute(y1 - y0) > steps then
+            steps := absolute(y1 - y0);
+        end if;
+        steps := ceiling(steps);
+        if steps < 1.0 then
+            plot(&~pixels, c, whole(x0), whole(y0), color);
+            return nil;
+        end if;
+        if steps > 100000.0 then
+            steps := 100000.0;
+        end if;
+        var i: Float64 := 0.0;
+        while i <= steps do
+            plot(&~pixels, c, whole(x0 + (((x1 - x0) * i) / steps)), whole(y0 + (((y1 - y0) * i) / steps)), color);
+            i := i + 1.0;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function fillRect(pixels: &![Buffer[Nat8], R], c: Canvas, x0: Float64, y0: Float64, x1: Float64, y1: Float64, color: Nat32): Unit is
+        var y: Int64 := whole(y0);
+        let y_end: Int64 := whole(y1);
+        let x_start: Int64 := whole(x0);
+        let x_end: Int64 := whole(x1);
+        while y < y_end do
+            var x: Int64 := x_start;
+            while x < x_end do
+                plot(&~pixels, c, x, y, color);
+                x := x + 1;
+            end while;
+            y := y + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function disc(pixels: &![Buffer[Nat8], R], c: Canvas, cx: Float64, cy: Float64, color: Nat32): Unit is
+        let x0: Int64 := whole(cx);
+        let y0: Int64 := whole(cy);
+        var dy: Int64 := -3;
+        while dy <= 3 do
+            var dx: Int64 := -3;
+            while dx <= 3 do
+                if ((dx * dx) + (dy * dy)) <= 9 then
+                    plot(&~pixels, c, x0 + dx, y0 + dy, color);
+                end if;
+                dx := dx + 1;
+            end while;
+            dy := dy + 1;
+        end while;
+        return nil;
+    end;
+
+    -- One bar of a row at category c on the canvas, as the svg draws it.
+    generic [R: Region, S: Region]
+    function pngCategoryBar(pixels: &![Buffer[Nat8], R], c: Canvas, f: &[Figure, S], fr: Frame, s: Index, at: Index, color: Nat32): Unit is
+        let v: Float64 := nth(&(f->ys), nth(&(f->starts), s) + at);
+        if isFinite(v) then
+            let since: Float64 := barBase(f, s, at, v > 0.0);
+            if horizontalOf(f) then
+                let first: Float64 := pixelX(fr, since);
+                let second: Float64 := pixelX(fr, since + v);
+                var left: Float64 := first;
+                var right: Float64 := second;
+                if second < first then
+                    left := second;
+                    right := first;
+                end if;
+                fillRect(&~pixels, c, left, pixelY(fr, barRight(f, s, at)), right, pixelY(fr, barLeft(f, s, at)), color);
+            else
+                let first: Float64 := pixelY(fr, since);
+                let second: Float64 := pixelY(fr, since + v);
+                var top: Float64 := first;
+                var bottom: Float64 := second;
+                if second < first then
+                    top := second;
+                    bottom := first;
+                end if;
+                fillRect(&~pixels, c, pixelX(fr, barLeft(f, s, at)), top, pixelX(fr, barRight(f, s, at)), bottom, color);
+            end if;
+        end if;
+        return nil;
+    end;
+
+    -- The x of a pixel in the plot, the other way of pixelX.
+    function unPixel(fr: Frame, px: Float64): Float64 is
+        return fr.xLow + (((px - fr.left) / fr.plotWidth) * (fr.xHigh - fr.xLow));
+    end;
+
+    -- The value of the area row r at x: the two values beside x joined by
+    -- a straight edge, flat over half a step beside the first and the last
+    -- index, and 0 where the row has no finite value.
+    generic [R: Region]
+    function areaRowValueAt(f: &[Figure, R], r: Index, x: Float64): Float64 is
+        let n: Index := nth(&(f->counts), r);
+        if n = 0 then
+            return 0.0;
+        end if;
+        return areaPartValueAt(f, r, 0, n - 1, x);
+    end;
+
+    -- The value of the part of the area row r from the index first to the
+    -- index final at x, as the svg draws the part: the two values beside x
+    -- joined by a straight edge, flat over half a step beside the first and
+    -- the last index of the part.  The part is drawn on its own, so the NaN
+    -- that ends it does not cut off the shoulder beside it.
+    generic [R: Region]
+    function areaPartValueAt(f: &[Figure, R], r: Index, first: Index, final: Index, x: Float64): Float64 is
+        let start: Index := nth(&(f->starts), r);
+        let x_first: Float64 := nth(&(f->xs), start + first);
+        let x_final: Float64 := nth(&(f->xs), start + final);
+        if (x < (x_first - area_half)) or (x > (x_final + area_half)) then
+            return 0.0;
+        end if;
+        var k: Index := first;
+        while ((k + 1) <= final) and ((nth(&(f->xs), start + k + 1)) <= x) do
+            k := k + 1;
+        end while;
+        let v0: Float64 := nth(&(f->ys), start + k);
+        if not isFinite(v0) then
+            return 0.0;
+        end if;
+        if (x <= nth(&(f->xs), start + k)) or (k >= final) then
+            return v0;
+        end if;
+        let v1: Float64 := nth(&(f->ys), start + k + 1);
+        if not isFinite(v1) then
+            return 0.0;
+        end if;
+        let x0: Float64 := nth(&(f->xs), start + k);
+        let x1: Float64 := nth(&(f->xs), start + k + 1);
+        return v0 + (((v1 - v0) * (x - x0)) / (x1 - x0));
+    end;
+
+    -- The base of the area row s at x: the sum of the area rows before it,
+    -- the same sum the svg joins between its indices.
+    generic [R: Region]
+    function areaBaseAt(f: &[Figure, R], s: Index, x: Float64): Float64 is
+        var total: Float64 := 0.0;
+        var r: Index := 0;
+        while r < s do
+            if nth(&(f->kinds), r) = kind_area then
+                total := total + areaRowValueAt(f, r, x);
+            end if;
+            r := r + 1;
+        end while;
+        return total;
+    end;
+
+    -- The columns of a part of an area on the canvas, as the svg paints the
+    -- part: from the column under the first index less half a step to the
+    -- last column the part still covers, which is the column under the last
+    -- index plus half a step, and the one before it when that edge falls on
+    -- a column's start.  A column the svg paints only in part is painted
+    -- too, so the shoulders beside the ends are not cut off, and a part of
+    -- a single value keeps the width of its group.  Each column reaches from
+    -- the base line up to the value at the middle of the column, the value
+    -- of the part, not of the NaN that ends it.
+    generic [R: Region, S: Region]
+    function pngAreaPart(pixels: &![Buffer[Nat8], R], c: Canvas, f: &[Figure, S], fr: Frame, s: Index, first: Index, final: Index, color: Nat32): Unit is
+        let start: Index := nth(&(f->starts), s);
+        let first_x: Float64 := nth(&(f->xs), start + first) - area_half;
+        let final_x: Float64 := nth(&(f->xs), start + final) + area_half;
+        let first_px: Float64 := pixelX(fr, first_x);
+        let final_px: Float64 := pixelX(fr, final_x);
+        var col: Int64 := toWhole(floor(first_px));
+        var last: Int64 := toWhole(ceiling(final_px)) - 1;
+        if last < col then
+            last := col;
+        end if;
+        -- The last column is the last one the part covers at all; a part
+        -- that ends on the start of a column does not paint the column
+        -- behind it, so a row without a NaN is painted as it was.
+        while col <= last do
+            var x: Float64 := unPixel(fr, float(col) + 0.5);
+            if x < first_x then
+                x := first_x;
+            end if;
+            if x > final_x then
+                x := final_x;
+            end if;
+            let base: Float64 := areaBaseAt(f, s, x);
+            let top: Float64 := pixelY(fr, base + areaPartValueAt(f, s, first, final, x));
+            let bottom: Float64 := pixelY(fr, base);
+            if top < bottom then
+                fillRect(&~pixels, c, float(col), top, float(col + 1), bottom, color);
+            else
+                fillRect(&~pixels, c, float(col), bottom, float(col + 1), top, color);
+            end if;
+            col := col + 1;
+        end while;
+        return nil;
+    end;
+
+    -- An area of a row on the canvas, broken into parts where its values
+    -- are not finite.
+    generic [R: Region, S: Region]
+    function pngArea(pixels: &![Buffer[Nat8], R], c: Canvas, f: &[Figure, S], fr: Frame, s: Index): Unit is
+        let color: Nat32 := nth(&(f->colors), s);
+        let n: Index := nth(&(f->counts), s);
+        var i: Index := 0;
+        while i < n do
+            if not isFinite(nth(&(f->ys), nth(&(f->starts), s) + i)) then
+                i := i + 1;
+            else
+                var j: Index := i;
+                while (j < n) and isFinite(nth(&(f->ys), nth(&(f->starts), s) + j)) do
+                    j := j + 1;
+                end while;
+                pngAreaPart(&~pixels, c, f, fr, s, i, j - 1, color);
+                i := j;
+            end if;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function pngSeries(pixels: &![Buffer[Nat8], R], c: Canvas, f: &[Figure, S], fr: Frame, s: Index): Unit is
+        let kind: Nat8 := nth(&(f->kinds), s);
+        let color: Nat32 := nth(&(f->colors), s);
+        let start: Index := nth(&(f->starts), s);
+        let n: Index := nth(&(f->counts), s);
+        let w: Float64 := nth(&(f->widths), s);
+        if kind = kind_area then
+            pngArea(&~pixels, c, f, fr, s);
+            return nil;
+        end if;
+        var have_previous: Bool := false;
+        var px: Float64 := 0.0;
+        var py: Float64 := 0.0;
+        var i: Index := 0;
+        while i < n do
+            let x: Float64 := nth(&(f->xs), start + i);
+            let y: Float64 := nth(&(f->ys), start + i);
+            if isFinite(x) and isFinite(y) then
+                let qx: Float64 := pixelX(fr, x);
+                let qy: Float64 := pixelY(fr, y);
+                if kind = kind_line then
+                    if have_previous then
+                        drawLine(&~pixels, c, px, py, qx, qy, color);
+                    end if;
+                    px := qx;
+                    py := qy;
+                    have_previous := true;
+                else if kind = kind_scatter then
+                    disc(&~pixels, c, qx, qy, color);
+                else if kind = kind_category_bar then
+                    pngCategoryBar(&~pixels, c, f, fr, s, i, color);
+                else
+                    fillRect(&~pixels, c, qx, qy, pixelX(fr, x + w), pixelY(fr, 0.0), color);
+                end if;
+            else
+                have_previous := false;
+            end if;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    generic [R: Region, S: Region]
+    function pngHeat(pixels: &![Buffer[Nat8], R], c: Canvas, f: &[Figure, S], fr: Frame): Unit is
+        let spread: Spread := heatSpread(f);
+        var r: Index := 0;
+        while r < f->heatRows do
+            var col: Index := 0;
+            while col < f->heatCols do
+                let v: Float64 := nth(&(f->heat), (r * (f->heatCols)) + col);
+                fillRect(&~pixels, c, pixelX(fr, wide(col)), pixelY(fr, wide((f->heatRows) - r)), pixelX(fr, wide(col + 1)),
+                    pixelY(fr, wide(((f->heatRows) - r) - 1)), heatColor((v - spread.low) / (spread.high - spread.low)));
+                col := col + 1;
+            end while;
+            r := r + 1;
+        end while;
+        return nil;
+    end;
+
+    -- Text in the pixel font: each glyph five pixels wide and seven high,
+    -- with a pixel between glyphs, each pixel a square of scale.  The text
+    -- begins at x with the top of its glyphs at y; turned, it runs upwards
+    -- from x, y with the top of its glyphs to the left, as the label of y.
+    generic [R: Region, S: Region]
+    function drawText(pixels: &![Buffer[Nat8], R], c: Canvas, text: Span[Nat8, S], x: Float64, y: Float64, scale: Int64, turned: Bool, color: Nat32): Unit is
+        let ox: Int64 := whole(x);
+        let oy: Int64 := whole(y);
+        var i: Index := 0;
+        while i < spanLength(text) do
+            var row: Index := 0;
+            while row < 7 do
+                let bits: Nat8 := glyphRow(text[i], row);
+                var col: Index := 0;
+                while col < 5 do
+                    if rem(bits / bitOf(4 - col), 2) = 1 then
+                        let gx: Int64 := toWideInt((6 * i) + col) * scale;
+                        let gy: Int64 := toWideInt(row) * scale;
+                        var sy: Int64 := 0;
+                        while sy < scale do
+                            var sx: Int64 := 0;
+                            while sx < scale do
+                                if turned then
+                                    plot(&~pixels, c, (ox + gy) + sy, (oy - gx) - sx, color);
+                                else
+                                    plot(&~pixels, c, (ox + gx) + sx, (oy + gy) + sy, color);
+                                end if;
+                                sx := sx + 1;
+                            end while;
+                            sy := sy + 1;
+                        end while;
+                    end if;
+                    col := col + 1;
+                end while;
+                row := row + 1;
+            end while;
+            i := i + 1;
+        end while;
+        return nil;
+    end;
+
+    function bitOf(k: Index): Nat8 is
+        var b: Nat8 := 1;
+        var i: Index := 0;
+        while i < k do
+            b := b * 2;
+            i := i + 1;
+        end while;
+        return b;
+    end;
+
+    function toWideInt(i: Index): Int64 is
+        case toInt64(i) of
+            when Some(value as v: Int64) do
+                return v;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- The width in pixels of n glyphs of scale.
+    function textWidth(n: Index, scale: Int64): Float64 is
+        if n = 0 then
+            return 0.0;
+        end if;
+        return wide((6 * n) - 1) * float(scale);
+    end;
+
+    -- The number of a tick in the pixel font, centred below the axis of x
+    -- or ending left of the axis of y.
+    generic [R: Region]
+    function drawTick(pixels: &![Buffer[Nat8], R], c: Canvas, k: Int64, e: Int64, x: Float64, y: Float64, horizontal: Bool, color: Nat32): Unit is
+        var b: StringBuilder := makeStringBuilder();
+        writeTick(&!b, k, e);
+        let text: String := finalize(b);
+        let w: Float64 := textWidth(stringLength(&text), 1);
+        if horizontal then
+            drawText(&~pixels, c, asSpan(&text), x - (w / 2.0), y + 9.0, 1, false, color);
+        else
+            drawText(&~pixels, c, asSpan(&text), (x - 8.0) - w, y - 3.0, 1, false, color);
+        end if;
+        destroyString(text);
+        return nil;
+    end;
+
+    -- The ticks of one axis: a short line and the number of each.  Under
+    -- the axis of x with categories stand their names instead.
+    generic [R: Region, S: Region]
+    function pngTicks(pixels: &![Buffer[Nat8], R], c: Canvas, f: &[Figure, S], fr: Frame, horizontal: Bool, on_side: Bool): Unit is
+        if on_side and (f->categoryCount > 0) then
+            if not horizontal then
+                pngCategorySide(&~pixels, c, f, fr);
+                return nil;
+            end if;
+        else if horizontal and (f->categoryCount > 0) then
+            pngCategoryAxis(&~pixels, c, f, fr);
+            return nil;
+        end if;
+        var low: Float64 := fr.yLow;
+        var high: Float64 := fr.yHigh;
+        if horizontal then
+            low := fr.xLow;
+            high := fr.xHigh;
+        end if;
+        let step: Step := stepOf(low, high);
+        let value: Float64 := stepValue(step);
+        var k: Int64 := toWhole(ceiling(low / value));
+        let last: Int64 := toWhole(floor(high / value));
+        while k <= last do
+            let v: Float64 := float(k) * value;
+            if horizontal then
+                let x: Float64 := pixelX(fr, v);
+                let y: Float64 := fr.top + fr.plotHeight;
+                drawLine(&~pixels, c, x, y, x, y + 5.0, inkOf(f));
+                drawTick(&~pixels, c, k * step.multiple, step.exponent, x, y, true, inkOf(f));
+            else
+                let y: Float64 := pixelY(fr, v);
+                drawLine(&~pixels, c, fr.left - 5.0, y, fr.left, y, inkOf(f));
+                drawTick(&~pixels, c, k * step.multiple, step.exponent, fr.left, y, false, inkOf(f));
+            end if;
+            k := k + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The axis of x over categories in the pixel font: a tick under the
+    -- centre of each, and the name of every n-th there.
+    generic [R: Region, S: Region]
+    function pngCategoryAxis(pixels: &![Buffer[Nat8], R], c: Canvas, f: &[Figure, S], fr: Frame): Unit is
+        let y: Float64 := fr.top + fr.plotHeight;
+        let stride: Index := nameStride(f, fr, true);
+        let all: Span[Nat8, S] := wholeSpan(&(f->names));
+        var at: Index := 0;
+        while at < f->categoryCount do
+            let x: Float64 := pixelX(fr, wide(at));
+            drawLine(&~pixels, c, x, y, x, y + 5.0, inkOf(f));
+            if ((rem(at, stride)) = 0) and (nameLength(f, at) > 0) then
+                let part: Span[Nat8, S] := spanPart(all, nameStart(f, at), nameLength(f, at));
+                let w: Float64 := textWidth(spanLength(part), 1);
+                drawText(&~pixels, c, part, x - (w / 2.0), y + 9.0, 1, false, inkOf(f));
+            end if;
+            at := at + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The names of the categories left of the axis of y in the pixel font,
+    -- right-aligned, on the middle of their group, only every n-th when the
+    -- groups are too short.  A name too wide for the left margin is cut at
+    -- a character boundary and ends with "...".
+    generic [R: Region, S: Region]
+    function pngCategorySide(pixels: &![Buffer[Nat8], R], c: Canvas, f: &[Figure, S], fr: Frame): Unit is
+        let stride: Index := nameStrideSide(f, fr);
+        let all: Span[Nat8, S] := wholeSpan(&(f->names));
+        var at: Index := 0;
+        while at < f->categoryCount do
+            let y: Float64 := pixelY(fr, wide(at));
+            if ((rem(at, stride)) = 0) and (nameLength(f, at) > 0) then
+                let room: Float64 := nameRoom(f);
+                let full: Span[Nat8, S] := spanPart(all, nameStart(f, at), nameLength(f, at));
+                var keep: Index := nameLength(f, at);
+                if (wide(bytesToChars(full, nameLength(f, at))) * 6.0) > room then
+                    let fit: Float64 := floor(room / 6.0) - 3.0;
+                    if fit < 0.0 then
+                        keep := 0;
+                    else
+                        keep := charsToBytes(full, toIndexOf(toWhole(fit)));
+                    end if;
+                end if;
+                let part: Span[Nat8, S] := spanPart(all, nameStart(f, at), keep);
+                let w: Float64 := textWidth(spanLength(part), 1);
+                if keep < nameLength(f, at) then
+                    var cut: StringBuilder := makeStringBuilder();
+                    writeString(&!cut, part);
+                    writeString(&!cut, "...");
+                    let text: String := finalize(cut);
+                    let whole_w: Float64 := textWidth(stringLength(&text), 1);
+                    drawText(&~pixels, c, asSpan(&text), (fr.left - name_gap) - whole_w, y - 3.0, 1, false, inkOf(f));
+                    destroyString(text);
+                else
+                    drawText(&~pixels, c, part, (fr.left - name_gap) - w, y - 3.0, 1, false, inkOf(f));
+                end if;
+            end if;
+            at := at + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The guide lines at the ticks of y on the canvas.
+    generic [R: Region]
+    function pngGrid(pixels: &![Buffer[Nat8], R], c: Canvas, fr: Frame, on_side: Bool): Unit is
+        var low: Float64 := fr.yLow;
+        var high: Float64 := fr.yHigh;
+        if on_side then
+            low := fr.xLow;
+            high := fr.xHigh;
+        end if;
+        let step: Step := stepOf(low, high);
+        let value: Float64 := stepValue(step);
+        var k: Int64 := toWhole(ceiling(low / value));
+        let last: Int64 := toWhole(floor(high / value));
+        while k <= last do
+            let v: Float64 := float(k) * value;
+            if on_side then
+                let x: Float64 := pixelX(fr, v);
+                drawLine(&~pixels, c, x, fr.top, x, fr.top + fr.plotHeight, dark_grid);
+            else
+                let y: Float64 := pixelY(fr, v);
+                drawLine(&~pixels, c, fr.left, y, fr.left + fr.plotWidth, y, dark_grid);
+            end if;
+            k := k + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The legend under the plot in the pixel font: a colour field and a
+    -- name for each series, broken into rows as in the svg; never a name
+    -- left out, as in the svg.
+    generic [R: Region, S: Region]
+    function pngLegend(pixels: &![Buffer[Nat8], R], c: Canvas, f: &[Figure, S], fr: Frame): Unit is
+        let lines: Index := legendLines(f);
+        if lines = 0 then
+            return nil;
+        end if;
+        let ink: Nat32 := inkOf(f);
+        let top: Float64 := fr.top + fr.plotHeight + legend_top;
+        var row: Index := 0;
+        var used: Float64 := 0.0;
+        var s: Index := 0;
+        while s < lines do
+            if lineLength(&(f->legend), s) > 0 then
+                let w: Float64 := legendEntryWidth(f, s, true);
+                if (used > 0.0) and ((used + w) > fr.plotWidth) then
+                    row := row + 1;
+                    used := 0.0;
+                end if;
+                let x: Float64 := fr.left + used;
+                let y: Float64 := top + (wide(row) * legend_row);
+                fillRect(&~pixels, c, x, y, x + legend_swatch, y + legend_swatch, nth(&(f->colors), s));
+                let part: Span[Nat8, S] := spanPart(wholeSpan(&(f->legend)), lineStart(&(f->legend), s), lineLength(&(f->legend), s));
+                drawText(&~pixels, c, part, x + legend_swatch + legend_gap, y + 1.0, 1, false, ink);
+                used := used + w;
+            end if;
+            s := s + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The slices of the pie, filled pixel by pixel, one colour each.
+    generic [R: Region, S: Region]
+    function pngPie(pixels: &![Buffer[Nat8], R], c: Canvas, f: &[Figure, S], fr: Frame): Unit is
+        let drawn: Index := pieDrawnCount(f);
+        if drawn = 0 then
+            return nil;
+        end if;
+        let total: Float64 := pieTotal(f);
+        var ends: Buffer[Float64] := pieEnds(f, total);
+        let cx: Float64 := fr.left + (fr.plotWidth / 2.0);
+        let cy: Float64 := fr.top + (fr.plotHeight / 2.0);
+        let r: Float64 := pieRadius(fr);
+        var y: Int64 := whole(cy - r);
+        let y_end: Int64 := whole(cy + r) + 1;
+        while y < y_end do
+            var x: Int64 := whole(cx - r);
+            let x_end: Int64 := whole(cx + r) + 1;
+            while x < x_end do
+                let dx: Float64 := (float(x) + 0.5) - cx;
+                let dy: Float64 := (float(y) + 0.5) - cy;
+                if ((dx * dx) + (dy * dy)) <= (r * r) then
+                    let k: Index := pieSliceAt(&ends, pieAngle(dx, dy));
+                    plot(&~pixels, c, x, y, pieColorAt(f, k));
+                end if;
+                x := x + 1;
+            end while;
+            y := y + 1;
+        end while;
+        destroyFree(ends);
+        return nil;
+    end;
+
+    -- The legend of the pie in the pixel font: a colour field and the name
+    -- of each entry.
+    generic [R: Region, S: Region]
+    function pngPieLegend(pixels: &![Buffer[Nat8], R], c: Canvas, f: &[Figure, S], fr: Frame): Unit is
+        let lines: Index := pieLegendLines(f);
+        if (lines = 0) or (fr.legendRows = 0) then
+            return nil;
+        end if;
+        let ink: Nat32 := inkOf(f);
+        let all: Span[Nat8, S] := wholeSpan(&(f->names));
+        let top: Float64 := fr.top + fr.plotHeight + legend_top;
+        var row: Index := 0;
+        var used: Float64 := 0.0;
+        var k: Index := 0;
+        while k < lines do
+            let w: Float64 := pieEntryWidth(f, k, true);
+            if (used > 0.0) and ((used + w) > fr.plotWidth) then
+                row := row + 1;
+                used := 0.0;
+            end if;
+            let x: Float64 := fr.left + used;
+            let y: Float64 := top + (wide(row) * legend_row);
+            fillRect(&~pixels, c, x, y, x + legend_swatch, y + legend_swatch, pieLegendColorAt(f, k));
+            let cat: Index := pieLegendValueIndex(f, k);
+            let part: Span[Nat8, S] := spanPart(all, nameStart(f, cat), nameLength(f, cat));
+            drawText(&~pixels, c, part, x + legend_swatch + legend_gap, y + 1.0, 1, false, ink);
+            used := used + w;
+            k := k + 1;
+        end while;
+        return nil;
+    end;
+
+    -- The title above the plot in the pixel font.
+    generic [R: Region, S: Region]
+    function pngTitle(pixels: &![Buffer[Nat8], R], c: Canvas, f: &[Figure, S]): Unit is
+        if length(&(f->title)) > 0 then
+            let w: Float64 := textWidth(length(&(f->title)), 2);
+            drawText(&~pixels, c, wholeSpan(&(f->title)), (wide(f->width) / 2.0) - (w / 2.0), 8.0, 2, false, inkOf(f));
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function renderPng(f: &[Figure, R]): String is
+        let fr: Frame := frameOf(f);
+        let c: Canvas := Canvas(width => f->width, height => f->height);
+        var pixels: Buffer[Nat8] := initialize(3 * (c.width * c.height), groundByte(f));
+        -- A ground that is not grey takes a byte of each channel; the
+        -- initialise above gave only one.
+        putGround(&!pixels, c, groundOf(f));
+        if f->pie then
+            pngPie(&!pixels, c, f, fr);
+            pngTitle(&!pixels, c, f);
+            pngPieLegend(&!pixels, c, f, fr);
+        else
+            let on_side: Bool := horizontalOf(f);
+            if f->dark then
+                pngGrid(&!pixels, c, fr, on_side);
+            end if;
+            if f->heatRows > 0 then
+                pngHeat(&!pixels, c, f, fr);
+            end if;
+            var s: Index := 0;
+            while s < length(&(f->kinds)) do
+                pngSeries(&!pixels, c, f, fr, s);
+                s := s + 1;
+            end while;
+            let bottom: Float64 := fr.top + fr.plotHeight;
+            drawLine(&!pixels, c, fr.left, bottom, fr.left + fr.plotWidth, bottom, inkOf(f));
+            drawLine(&!pixels, c, fr.left, fr.top, fr.left, bottom, inkOf(f));
+            pngTicks(&!pixels, c, f, fr, true, on_side);
+            pngTicks(&!pixels, c, f, fr, false, on_side);
+            pngTitle(&!pixels, c, f);
+            if length(&(f->xLabel)) > 0 then
+                let w: Float64 := textWidth(length(&(f->xLabel)), 2);
+                drawText(&!pixels, c, wholeSpan(&(f->xLabel)), (fr.left + (fr.plotWidth / 2.0)) - (w / 2.0), wide(f->height) - 26.0, 2, false, inkOf(f));
+            end if;
+            if length(&(f->yLabel)) > 0 then
+                let w: Float64 := textWidth(length(&(f->yLabel)), 2);
+                drawText(&!pixels, c, wholeSpan(&(f->yLabel)), 6.0, (fr.top + (fr.plotHeight / 2.0)) + (w / 2.0), 2, true, inkOf(f));
+            end if;
+            pngLegend(&!pixels, c, f, fr);
+        end if;
+        case makeImage(c.width, c.height, Rgb(), fromByteBuffer(pixels)) of
+            when Right(right as image: Image) do
+                let file: String := encodePng(&image);
+                destroyImage(image);
+                return file;
+            when Left(left as why: String) do
+                destroyString(why);
+                abort("Mirco.Yompi: the canvas does not make an image");
+        end case;
+    end;
+end module body.

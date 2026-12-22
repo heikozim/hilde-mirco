@@ -1,0 +1,276 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- The names of setCategories reach the pie only through a legend that
+-- setLegend asks for: a figure without one is drawn whatever its height,
+-- and only a legend that really does not fit is refused.
+import Standard.Buffer (Buffer, allocateEmpty, insertBack, destroyFree, wholeSpan);
+import Standard.String (String, asSpan, destroyString);
+import Standard.StringBuilder (StringBuilder, makeStringBuilder, writeString, finalize);
+import Standard.Text (equal, formatNat);
+import Standard.File (
+    FileDescriptor,
+    Command,
+    Running,
+    Process,
+    ProcessStatus,
+    makeCommand,
+    addArgument,
+    spawnProcess,
+    waitProcess,
+    exitCode,
+    readAll,
+    closeFile,
+    environmentValue
+);
+import Mirco.Element (Element);
+import Mirco.Array (NdArray, fromSpan, destroyNdArray);
+import Mirco.Yompi (Figure, figure, destroyFigure, setCategories, setLegend, setPie, renderSvg, renderPng);
+import Standard.Testing (assertTrue);
+
+module body Mirco.YompiLegend.Test is
+    -- Whether this run is the child that refusedInChild started for word.
+    function asChild(word: Span[Nat8, Static]): Bool is
+        case environmentValue("MIRCO_REFUSE") of
+            when Some(value as text: String) do
+                let child: Bool := equal(asSpan(&text), word);
+                destroyString(text);
+                return child;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- Whether the test programme can start itself again, through the
+    -- /proc/<pid>/exe of Linux; elsewhere a refusal test does not run.
+    function childCanRun(): Bool is
+        let command: Command := addArgument(addArgument(makeCommand("/bin/sh"), "-c"), "[ -x \"/proc/$PPID/exe\" ]");
+        case spawnProcess(command) of
+            when Some(value as running: Running) do
+                let { process: Process, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } := running;
+                let closed_input: Bool := closeFile(input);
+                let status: ProcessStatus := waitProcess(process);
+                let closed_output: Bool := closeFile(output);
+                let closed_errors: Bool := closeFile(errors);
+                return exitCode(status) = 0;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- True when needle occurs in hay.
+    generic [R: Region]
+    function contains(hay: Span[Nat8, R], needle: Span[Nat8, Static]): Bool is
+        if spanLength(needle) > spanLength(hay) then
+            return false;
+        end if;
+        var at: Index := 0;
+        while at <= (spanLength(hay) - spanLength(needle)) do
+            if equal(spanPart(hay, at, spanLength(needle)), needle) then
+                return true;
+            end if;
+            at := at + 1;
+        end while;
+        return false;
+    end;
+
+    -- Whether the test programme, started again for the test named test
+    -- with MIRCO_REFUSE set to word, stopped with an exit other than 0 and
+    -- words on its standard error.
+    function refusedInChild(test: Span[Nat8, Static], word: Span[Nat8, Static], words: Span[Nat8, Static]): Bool is
+        let command: Command := addArgument(addArgument(addArgument(addArgument(makeCommand("/bin/sh"), "-c"), "MIRCO_REFUSE=\"$1\" exec \"/proc/$PPID/exe\" \"$0\""), test), word);
+        case spawnProcess(command) of
+            when Some(value as running: Running) do
+                var { process: Process, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } := running;
+                let closed_input: Bool := closeFile(input);
+                var seen: Bool := false;
+                case readAll(&!errors) of
+                    when Some(value as text: String) do
+                        seen := contains(asSpan(&text), words);
+                        destroyString(text);
+                    when None do
+                        seen := false;
+                end case;
+                let status: ProcessStatus := waitProcess(process);
+                let closed_output: Bool := closeFile(output);
+                let closed_errors: Bool := closeFile(errors);
+                return seen and (exitCode(status) /= 0);
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- A vector of two values.
+    function pair(a: Float64, b: Float64): NdArray[Float64] is
+        var values: Buffer[Float64] := allocateEmpty();
+        insertBack(&!values, a);
+        insertBack(&!values, b);
+        var shape: Buffer[Index] := allocateEmpty();
+        insertBack(&!shape, 2);
+        let made: NdArray[Float64] := fromSpan(wholeSpan(&shape), wholeSpan(&values));
+        destroyFree(shape);
+        destroyFree(values);
+        return made;
+    end;
+
+    -- The two colours of the slices.
+    function paletteTwo(): Buffer[Nat32] is
+        var colors: Buffer[Nat32] := allocateEmpty();
+        insertBack(&!colors, 2062260);
+        insertBack(&!colors, 16744272);
+        return colors;
+    end;
+
+    -- A vector of n values, all 1.0.
+    function many(n: Index): NdArray[Float64] is
+        var values: Buffer[Float64] := allocateEmpty();
+        var i: Index := 0;
+        while i < n do
+            insertBack(&!values, 1.0);
+            i := i + 1;
+        end while;
+        var shape: Buffer[Index] := allocateEmpty();
+        insertBack(&!shape, n);
+        let made: NdArray[Float64] := fromSpan(wholeSpan(&shape), wholeSpan(&values));
+        destroyFree(shape);
+        destroyFree(values);
+        return made;
+    end;
+
+    -- The count i as a Nat64, for the names of longNames.
+    function numberOf(i: Index): Nat64 is
+        case toNat64(i) of
+            when Some(value as v: Nat64) do
+                return v;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- The names "Messreihe Nummer 1" to "Messreihe Nummer n", one to a line.
+    function longNames(n: Index): String is
+        var b: StringBuilder := makeStringBuilder();
+        var i: Index := 1;
+        while i <= n do
+            if i > 1 then
+                writeString(&!b, "\n");
+            end if;
+            writeString(&!b, "Messreihe Nummer ");
+            let number: String := formatNat(numberOf(i));
+            writeString(&!b, asSpan(&number));
+            destroyString(number);
+            i := i + 1;
+        end while;
+        return finalize(b);
+    end;
+
+    -- A pie of 320x141: no legend fits below the plot, so only a figure
+    -- without setLegend is drawn.
+    function pieOf320x141(with_legend: Bool): String is
+        var f: Figure := figure(320, 141);
+        setCategories(&!f, "Ja\nNein");
+        if with_legend then
+            setLegend(&!f, "Anteil");
+        end if;
+        let values: NdArray[Float64] := pair(1.0, 1.0);
+        var colors: Buffer[Nat32] := paletteTwo();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return svg;
+    end;
+
+    -- A figure of 100 by 100 with categories and a pie: no legend was set,
+    -- so the names are drawn in no place and leave the plot its full room.
+    function testPieWithoutLegend100(): Unit is
+        var f: Figure := figure(100, 100);
+        setCategories(&!f, "Ja\nNein");
+        let values: NdArray[Float64] := pair(1.0, 1.0);
+        var colors: Buffer[Nat32] := paletteTwo();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), "</svg>"), "the svg is whole, nothing aborted");
+        assertTrue(not contains(asSpan(&svg), ">Ja</text>"), "no name without setLegend");
+        destroyString(svg);
+        let png: String := renderPng(&f);
+        assertTrue(contains(asSpan(&png), "PNG"), "the image is written too");
+        destroyString(png);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- The figure of 320x141 is drawn although no legend row fits below the
+    -- plot: without setLegend no row is needed, so nothing is refused.
+    function testPieWithoutLegend320x141(): Unit is
+        let svg: String := pieOf320x141(false);
+        assertTrue(contains(asSpan(&svg), "</svg>"), "the svg is whole, nothing aborted");
+        assertTrue(not contains(asSpan(&svg), ">Ja</text>"), "no name without setLegend");
+        destroyString(svg);
+        return nil;
+    end;
+
+    -- The shape ChartView gives a pie: 29 long names at 320x240, and no
+    -- setLegend.  They need more rows than the figure has room for, and
+    -- without a legend none of them is drawn, so nothing is refused.
+    function testPie29CategoriesWithoutLegend(): Unit is
+        var f: Figure := figure(320, 240);
+        let text: String := longNames(29);
+        setCategories(&!f, asSpan(&text));
+        destroyString(text);
+        let values: NdArray[Float64] := many(29);
+        var colors: Buffer[Nat32] := paletteTwo();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), "</svg>"), "the svg is whole, nothing aborted");
+        assertTrue(not contains(asSpan(&svg), ">Messreihe Nummer 1</text>"), "no name without setLegend");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- A legend that fits is still drawn: at 320x240 one row of names fits
+    -- below the plot, and the names of the categories stand in it.
+    function testPieLegendFits(): Unit is
+        var f: Figure := figure(320, 240);
+        setCategories(&!f, "Ja\nNein");
+        setLegend(&!f, "Anteil");
+        let values: NdArray[Float64] := pair(1.0, 1.0);
+        var colors: Buffer[Nat32] := paletteTwo();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), "</svg>"), "the svg is whole");
+        assertTrue(contains(asSpan(&svg), ">Ja</text>") and contains(asSpan(&svg), ">Nein</text>"), "the names of the categories in the legend");
+        destroyString(svg);
+        let png: String := renderPng(&f);
+        assertTrue(contains(asSpan(&png), "PNG"), "the image is written");
+        destroyString(png);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- The legend that really does not fit is still refused, in an own
+    -- process: at 320x141 the plot leaves 46 pixels below it, and the
+    -- first row of a legend needs 30 plus 16.
+    function testPieLegendTooTall(): Unit is
+        if asChild("pieLegendNoRoom") then
+            let svg: String := pieOf320x141(true);
+            destroyString(svg);
+            return nil;
+        end if;
+        assertTrue(childCanRun(), "the test programme starts itself again through /proc/<pid>/exe; without it this test did not run");
+        assertTrue(refusedInChild("testPieLegendTooTall", "pieLegendNoRoom", "need more room than the figure has below the plot"), "a legend that cannot fit below the plot is refused");
+        return nil;
+    end;
+end module body.

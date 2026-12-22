@@ -1,0 +1,25 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- The control of scripts/check-pure-c.sh: the same store, but the programme
+-- imports the opt-in module of DuckDB, so its build must link libduckdb.
+import Mirco.SchluckiStore.DuckDb (backendDuckDb);
+import Mirco.SchluckiStore (Store, StoreError, openStore, closeStore);
+
+module body Example.StoreDuckDb is
+    function main(): ExitCode is
+        case openStore(backendDuckDb(), ":memory:", true) of
+            when Right(right as opened: Store) do
+                closeStore(opened);
+                printLn("store duckdb");
+                return ExitSuccess();
+            when Left(left as failure: StoreError) do
+                printLn("store not opened");
+                return ExitFailure();
+        end case;
+    end;
+end module body.

@@ -1,0 +1,37 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- A script for tools/mirco-run: a store of the default backend, made in
+-- memory with one table and closed.  scripts/check-pure-c.sh builds it to
+-- show that a programme of the default backend links no DuckDB and no C++.
+import Mirco.SchluckiStore (Store, StoreError, openStore, closeStore, createTable, backendDefault, backendOf, backendSqlite);
+
+module body Example.StoreDefault is
+    function main(): ExitCode is
+        case openStore(backendDefault(), ":memory:", true) of
+            when Right(right as opened: Store) do
+                var store: Store := opened;
+                let sqlite: Bool := backendOf(&store) = backendSqlite();
+                let made: Either[StoreError, Unit] := createTable(&!store, "CREATE TABLE places (city TEXT, mass REAL)");
+                closeStore(store);
+                case made of
+                    when Right(right as done: Unit) do
+                        if sqlite then
+                            printLn("store sqlite");
+                            return ExitSuccess();
+                        end if;
+                    when Left(left as failure: StoreError) do
+                        skip;
+                end case;
+                printLn("store failed");
+                return ExitFailure();
+            when Left(left as failure: StoreError) do
+                printLn("store not opened");
+                return ExitFailure();
+        end case;
+    end;
+end module body.

@@ -1,0 +1,218 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+"""
+Draws figures of lines, points, histograms, bars over categories and heatmaps, as svg text or as a PNG image.
+
+Yompi stands for Your Own Math and Plotting Interface.
+
+- A figure has one pair of axes; their ranges hold every series, with ticks at steps of 1, 2 or 5 times a power of 10.
+- Both carry the title, the labels of the axes and the numbers of the ticks; PNG draws them in a pixel font of 5 by 7.
+- Bars over named categories lie side by side or stacked, the axis of y always holding zero; the names stand under their group instead of the numbers of x.
+- Areas lie over the categories or over 0, 1, 2 and so on, from their base up to their value, and stacked one on the other.
+- The legend stands under the plot, one colour field and one name to a series; a dark figure draws light text on a dark ground.
+- A line or a scatter of a figure with categories lies with x = 0, 1, 2 and so on on the centre of the categories.
+- A pie takes the place of the axes: one slice for each value above zero, from the top clockwise, named only in the legend under the plot.
+- A NaN in a series is left out; a figure without data draws its axes over the range 0 to 1.
+- The same figure gives the same bytes, in svg as in PNG.
+
+    var f: Figure := figure(640, 480);
+    addLine(&!f, &x, &y, 2062260);
+    let svg: String := renderSvg(&f);
+"""
+import Standard.String (String, length);
+import Mirco.Array (NdArray, rank, count);
+
+module Mirco.Yompi is
+    """
+    A figure being drawn: its size, its texts and its series.
+    """
+    type Figure: Linear;
+
+    """
+    A new figure of width by height pixels, without series.
+    """
+    function figure(width: Index, height: Index): Figure
+        requires (width >= 100) and (width <= 10000) and (height >= 100) and (height <= 10000)
+        ensures seriesCount(&result) = 0;
+
+    """
+    Gives the figure back.
+    No contract: a destroy function.
+    """
+    function destroyFigure(f: Figure): Unit;
+
+    """
+    The count of series added, a heatmap counted as one.
+    """
+    generic [R: Region]
+    function seriesCount(f: &[Figure, R]): Index
+        ensures result <= 1000000;
+
+    """
+    The title above the plot.
+    No contract: no precondition, since any text is taken; the svg escapes it and the PNG draws it from the glyphs of Mirco.Font.
+    """
+    generic [R: Region, S: Region]
+    function setTitle(f: &![Figure, R], text: Span[Nat8, S]): Unit;
+
+    """
+    The label below the axis of x.
+    No contract: no precondition, since any text is taken; the svg escapes it and the PNG draws it from the glyphs of Mirco.Font.
+    """
+    generic [R: Region, S: Region]
+    function setXLabel(f: &![Figure, R], text: Span[Nat8, S]): Unit;
+
+    """
+    The label beside the axis of y.
+    No contract: no precondition, since any text is taken; the svg escapes it and the PNG draws it from the glyphs of Mirco.Font.
+    """
+    generic [R: Region, S: Region]
+    function setYLabel(f: &![Figure, R], text: Span[Nat8, S]): Unit;
+
+    """
+    A line through the points x, y in their order, in the colour 0xRRGGBB.
+    """
+    generic [R: Region, S: Region, Q: Region]
+    function addLine(f: &![Figure, R], x: &[NdArray[Float64], S], y: &[NdArray[Float64], Q], color: Nat32): Unit
+        requires (count(x) = count(y)) and (count(x) > 0) and (color <= 16777215)
+        ensures (seriesCount(&f) = (old(seriesCount(&f)) + 1)) or (seriesCount(&f) = 1000000);
+
+    """
+    A point at each x, y, in the colour 0xRRGGBB.
+    """
+    generic [R: Region, S: Region, Q: Region]
+    function addScatter(f: &![Figure, R], x: &[NdArray[Float64], S], y: &[NdArray[Float64], Q], color: Nat32): Unit
+        requires (count(x) = count(y)) and (count(x) > 0) and (color <= 16777215)
+        ensures (seriesCount(&f) = (old(seriesCount(&f)) + 1)) or (seriesCount(&f) = 1000000);
+
+    """
+    A histogram of the values in bins of equal width from their smallest to their largest, as bars.
+    """
+    generic [R: Region, S: Region]
+    function addHistogram(f: &![Figure, R], values: &[NdArray[Float64], S], bins: Index, color: Nat32): Unit
+        requires (count(values) > 0) and (bins > 0) and (bins <= 10000) and (color <= 16777215)
+        ensures (seriesCount(&f) = (old(seriesCount(&f)) + 1)) or (seriesCount(&f) = 1000000);
+
+    """
+    The names of the categories of the bars, one name to a line, an empty line for a category without a name.
+    Each name stands centred under its group instead of the number of the axis of x; a name too wide for its
+    group is shown only for every n-th category, so that the shown names do not overlap.  The svg escapes
+    the ampersand and the angle brackets of a name.  Empty text is the one category without a name.
+    No contract: no precondition, since any text is taken; the count of the lines is not a property a contract can name.
+    """
+    generic [R: Region, S: Region]
+    function setCategories(f: &![Figure, R], names: Span[Nat8, S]): Unit;
+
+    """
+    A row of bars over the categories, one value for each category and a NaN for a category without a bar,
+    in the colour 0xRRGGBB, over a vector.  Without categories, the values give as many categories, without
+    names.  The rows of a group share 80 percent of the width of the group; a row shorter than the count of
+    the categories leaves the last categories without a bar, a longer one is cut.
+    """
+    generic [R: Region, S: Region]
+    function addBars(f: &![Figure, R], values: &[NdArray[Float64], S], color: Nat32): Unit
+        requires (rank(values) = 1) and (color <= 16777215)
+        ensures (seriesCount(&f) = (old(seriesCount(&f)) + 1)) or (seriesCount(&f) = 1000000);
+
+    """
+    Whether the rows of the categories stand one on the other, the positive values upward and the negative
+    downward, summed apart, or side by side.  Side by side is the default.
+    No contract: any figure takes the setting, and the range of y follows in the drawing.
+    """
+    generic [R: Region]
+    function setStacked(f: &![Figure, R], stacked: Bool): Unit;
+
+    """
+    Whether the bars over the categories lie on their side: the categories on the axis of y with the first at
+    the bottom, its name left of the axis and right-aligned on the middle of its group, and the numbers of the
+    values at the bottom with their guide lines upright.  Values run from left to right and a negative value
+    lies left of the zero point; side by side and stacked as upright, the first row of a group at the bottom.
+    The setting takes effect only when the figure has categories and every one of its series comes from addBars;
+    a figure of a line, an area, points, a pie, a heatmap or a histogram is drawn as it was.  The left margin
+    grows with the widest name at six pixels a character, at least 70 and at most 40 percent of the width; a
+    longer name is cut at a character boundary and ends with "...", and when the groups do not fit one line of
+    text in height the axis shows only every n-th name.  Upright is the default.
+    No contract: any figure takes the setting, and the drawing follows in the range of the values.
+    """
+    generic [R: Region]
+    function setHorizontal(f: &![Figure, R], horizontal: Bool): Unit;
+
+    """
+    A filled area under the values, one value for each category or, without categories, over x = 0, 1, 2 and so
+    on, in the colour 0xRRGGBB.  The area is closed down to the base line, zero or, stacked, the top of the row
+    before it.  A NaN in the row breaks the area into parts.
+    """
+    generic [R: Region, S: Region]
+    function addArea(f: &![Figure, R], values: &[NdArray[Float64], S], color: Nat32): Unit
+        requires (rank(values) = 1) and (color <= 16777215)
+        ensures (seriesCount(&f) = (old(seriesCount(&f)) + 1)) or (seriesCount(&f) = 1000000);
+
+    """
+    The names of the legend, one name to a line, in the order of the series; a name for each series is shown
+    beside its colour field, under the plot and never over the data.  The legend breaks into further lines when
+    the names do not fit in one, and the plot grows shorter by the room they take.  A figure without the room
+    below the plot for even one line of names is refused rather than drawn without them.  Empty text is no legend.
+    No contract: no precondition, since any text is taken; the count of the lines is not a property a contract can name.
+    """
+    generic [R: Region, S: Region]
+    function setLegend(f: &![Figure, R], names: Span[Nat8, S]): Unit;
+
+    """
+    Whether the figure draws light on dark: the ground 0x1e1e1e, the axes and the text 0xd4d4d4 and the grid
+    0x3c3c3c; or dark on light, which is the default.
+    No contract: any figure takes the setting, and the drawing only changes colour.
+    """
+    generic [R: Region]
+    function setDark(f: &![Figure, R], dark: Bool): Unit;
+
+    """
+    The ground and the ink of the figure, as 0xRRGGBB: the ground, the axes, the strokes of the axes and every
+    text, the title's label of y included, in the svg and in the PNG.  Without a call the figure takes the
+    colours of setDark; with one it keeps them whatever the order of the two calls, and setDark goes on
+    deciding only the guide lines.  The legend, the title and the colours of the series are unchanged.
+    """
+    generic [R: Region]
+    function setColors(f: &![Figure, R], ground: Nat32, ink: Nat32): Unit
+        requires (ground <= 16777215) and (ink <= 16777215);
+
+    """
+    A pie of the values in the colours 0xRRGGBB of the span, in the place of the axes: one slice for
+    each value that is finite and above zero, the first at the top and the rest clockwise, a colour
+    that repeats when there are fewer than there are values.  The names of setCategories stand in a
+    legend under the plot when setLegend names it, and without setLegend no name is drawn and no
+    room for a legend is demanded; no name stands on a slice.  A single slice is a
+    full circle; a zero keeps its name in the legend although it draws no slice, and a NaN or a
+    negative value is left out of both.  A figure without a drawn value shows only the title.
+    """
+    generic [R: Region, S: Region, C: Region]
+    function setPie(f: &![Figure, R], values: &[NdArray[Float64], S], colors: Span[Nat32, C]): Unit
+        requires (rank(values) = 1) and (count(values) > 0) and (spanLength(colors) >= 1);
+
+    """
+    A heatmap of a matrix, row 0 at the top and column 0 at the left, from dark blue for the smallest value
+    to yellow for the largest; the axes count the columns and the rows.
+    """
+    generic [R: Region, S: Region]
+    function setHeatmap(f: &![Figure, R], matrix: &[NdArray[Float64], S]): Unit
+        requires rank(matrix) = 2
+        ensures seriesCount(&f) >= 1;
+
+    """
+    The figure as an svg document.
+    """
+    generic [R: Region]
+    function renderSvg(f: &[Figure, R]): String
+        ensures length(&result) > 0;
+
+    """
+    The figure as a PNG image of 8 bits for red, green and blue.
+    """
+    generic [R: Region]
+    function renderPng(f: &[Figure, R]): String
+        ensures length(&result) > 0;
+end module.

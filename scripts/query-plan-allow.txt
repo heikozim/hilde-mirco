@@ -1,0 +1,4 @@
+# Whole reads that stay, each with its reason (Hilde scripts/check-query-plan.py).
+table places -- a table of the store suite (SchluckiStore.Suite): the few rows its assertions write
+table nulls -- a table of the store suite (SchluckiStore.Suite): the few rows its assertions write
+table typed -- a table of the store suite (SchluckiStore.Suite): the few rows its assertions write

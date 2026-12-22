@@ -1,0 +1,222 @@
+#!/bin/sh
+# A REPL for Mirco (tools/mirco-repl.test.sh checks it): each input becomes one
+# programme of Hilde that runs the kept lines of the session again, then the
+# new input, with hilde run.  POSIX sh.
+#
+#     HILDE=/path/to/hilde tools/mirco-repl SESSION          read from the terminal
+#     HILDE=/path/to/hilde tools/mirco-repl eval SESSION     one input from stdin
+#     HILDE=/path/to/hilde tools/mirco-repl reset SESSION    forget the session
+#     HILDE=/path/to/hilde tools/mirco-repl batch SESSION    inputs from stdin
+#
+# batch: the inputs on stdin, apart by lines "--- mirco-repl next ---", as
+# one programme: one compile for all of them (the imports in its head, the
+# statements in order, the answer of each after a line "--- mirco-repl
+# answer K ---", K from 1).  Exit 0 when it ran through; then every input
+# is kept as eval would keep it.  Otherwise exit 1 and nothing is kept: the
+# caller gives the inputs to eval one by one.
+#
+# An input is "import Module (names);" (kept), "= EXPRESSION" (shown with
+# printLn, not kept) or statements of the body of main (kept when they
+# succeed).  A line ending with a backslash goes on with the next one.  The
+# session directory, mode 0700, holds imports.txt, lines.txt, state/ (the
+# files of Mirco.Cell, MIRCO_NOTEBOOK_STATE) and Session.hiq, the last
+# programme.  Exit of eval: 0 for an input that succeeded, 1 for one the
+# compiler refused or that failed, 9 for anything else.
+set -u
+umask 077
+abort() {
+	echo "mirco-repl: $*" >&2
+	exit 9
+}
+usage() {
+	echo "usage: mirco-repl SESSION | eval SESSION | reset SESSION | batch SESSION" >&2
+	exit 9
+}
+case "${1:-}" in
+eval | reset | batch)
+	[ $# -eq 2 ] || usage
+	command=$1
+	session=$2
+	;;
+'') usage ;;
+*)
+	[ $# -eq 1 ] || usage
+	command=loop
+	session=$1
+	;;
+esac
+H=${HILDE:-}
+[ -n "$H" ] && [ -d "$H/standard/src" ] || abort "HILDE does not name a Hilde tree with standard/src"
+compiler=${HILDE_COMPILER:-$H/hilde}
+case "$compiler" in /*) ;; *) compiler="$PWD/$compiler" ;; esac
+[ -x "$compiler" ] || abort "no compiler at $compiler"
+root=$(cd "$(dirname "$0")/.." && pwd) || exit 9
+modules="$root/src:$H/standard/src:$H/bindings/generated"
+case "$modules" in *[!A-Za-z0-9/._:-]*) abort "a path of the modules holds a byte other than letters, digits and / . _ - : $modules" ;; esac
+
+own_directory() {
+	if [ -L "$1" ] || { [ -e "$1" ] && ! [ -d "$1" ]; }; then
+		abort "$1 is there and no directory"
+	fi
+	[ -d "$1" ] || mkdir -p "$1" || abort "cannot make $1"
+	[ -O "$1" ] || abort "$1 belongs to another user"
+	chmod 700 "$1" || abort "cannot set the mode of $1"
+}
+
+if [ "$command" = reset ]; then
+	[ -d "$session" ] || exit 0
+	[ -L "$session" ] && abort "$session is a link"
+	[ -O "$session" ] || abort "$session belongs to another user"
+	rm -f "$session/imports.txt" "$session/lines.txt" "$session/Session.hiq" "$session/out.txt" "$session/err.txt"
+	rm -rf "$session/state"
+	exit 0
+fi
+
+own_directory "$session"
+session=$(cd "$session" && pwd) || exit 9
+own_directory "$session/state"
+[ -f "$session/imports.txt" ] || : > "$session/imports.txt"
+[ -f "$session/lines.txt" ] || : > "$session/lines.txt"
+marker='--- mirco-repl answer ---'
+
+# The programme of the input in the file $1, written to Session.hiq.
+write_programme() {
+	{
+		cat "$session/imports.txt"
+		case "$kind" in import) cat "$1" ;; esac
+		echo "module body Repl.Session is"
+		echo "    function main(): ExitCode is"
+		sed 's/^/        /' "$session/lines.txt"
+		echo "        printLn(\"$marker\");"
+		case "$kind" in
+		show) printf '        printLn(%s);\n' "$expression" ;;
+		lines) sed 's/^/        /' "$1" ;;
+		esac
+		echo "        return ExitSuccess();"
+		echo "    end;"
+		echo "end module body."
+	} > "$session/Session.hiq"
+}
+
+# Runs the input in the file $1; prints the answer; 0 when it succeeded.
+answer() {
+	first=$(sed -n '1p' "$1")
+	case "$first" in
+	import\ *) kind=import ;;
+	=*)
+		kind=show
+		expression=$(tr '\n' ' ' < "$1" | sed 's/^=[[:space:]]*//; s/[[:space:]]*;*[[:space:]]*$//')
+		;;
+	*) kind=lines ;;
+	esac
+	write_programme "$1"
+	(cd "$session" && MIRCO_NOTEBOOK_STATE="$session/state" exec "$compiler" run "--modules=$modules" "$session/Session.hiq") < /dev/null > "$session/out.txt" 2> "$session/err.txt"
+	rc=$?
+	# What came after the marker: the answer of this input alone.
+	sed -n "/^$marker\$/,\$p" "$session/out.txt" | sed '1d'
+	if [ "$rc" != 0 ]; then
+		if ! grep -q -x -F -e "$marker" "$session/out.txt"; then
+			# Refused before the marker: the messages of the compiler, or a
+			# kept line that fails now.
+			grep -v '^hilde cache: ' "$session/err.txt"
+		else
+			grep -v '^hilde cache: ' "$session/err.txt"
+			echo "exit $rc"
+		fi
+		return 1
+	fi
+	case "$kind" in
+	import) cat "$1" >> "$session/imports.txt" ;;
+	lines) cat "$1" >> "$session/lines.txt" ;;
+	esac
+	return 0
+}
+
+# The inputs of $1 (apart by lines "--- mirco-repl next ---") as one
+# programme; the answers of each after its line of answer K.
+batch() {
+	parts="$session/batch"
+	rm -rf "$parts"
+	mkdir "$parts" || return 9
+	awk -v dir="$parts" 'BEGIN { k = 1; file = dir "/" k } $0 == "--- mirco-repl next ---" { close(file); k++; file = dir "/" k; next } { print > file }' "$1"
+	: > "$parts/imports"
+	: > "$parts/lines"
+	: > "$parts/body"
+	k=1
+	while [ -f "$parts/$k" ]; do
+		printf '        printLn("--- mirco-repl answer %d ---");\n' "$k" >> "$parts/body"
+		if grep -q '[^[:space:]]' "$parts/$k"; then
+			first=$(sed -n '1p' "$parts/$k")
+			case "$first" in
+			import\ *) cat "$parts/$k" >> "$parts/imports" ;;
+			=*)
+				expression=$(tr '\n' ' ' < "$parts/$k" | sed 's/^=[[:space:]]*//; s/[[:space:]]*;*[[:space:]]*$//')
+				printf '        printLn(%s);\n' "$expression" >> "$parts/body"
+				;;
+			*)
+				sed 's/^/        /' "$parts/$k" >> "$parts/body"
+				cat "$parts/$k" >> "$parts/lines"
+				;;
+			esac
+		fi
+		k=$((k + 1))
+	done
+	{
+		cat "$session/imports.txt" "$parts/imports"
+		echo "module body Repl.Session is"
+		echo "    function main(): ExitCode is"
+		sed 's/^/        /' "$session/lines.txt"
+		echo "        printLn(\"$marker\");"
+		cat "$parts/body"
+		echo "        return ExitSuccess();"
+		echo "    end;"
+		echo "end module body."
+	} > "$session/Session.hiq"
+	(cd "$session" && MIRCO_NOTEBOOK_STATE="$session/state" exec "$compiler" run "--modules=$modules" "$session/Session.hiq") < /dev/null > "$session/out.txt" 2> "$session/err.txt"
+	rc=$?
+	if [ "$rc" != 0 ]; then
+		rm -rf "$parts"
+		return 1
+	fi
+	sed -n "/^$marker\$/,\$p" "$session/out.txt" | sed '1d'
+	cat "$parts/imports" >> "$session/imports.txt"
+	cat "$parts/lines" >> "$session/lines.txt"
+	rm -rf "$parts"
+	return 0
+}
+
+input="$session/input.txt"
+if [ "$command" = batch ]; then
+	cat > "$input" || exit 9
+	batch "$input"
+	exit $?
+fi
+if [ "$command" = eval ]; then
+	cat > "$input" || exit 9
+	[ -s "$input" ] || exit 0
+	answer "$input"
+	exit $?
+fi
+
+# The loop: a prompt, lines joined at a trailing backslash.
+: > "$input"
+while :; do
+	if [ -s "$input" ]; then
+		printf '...> '
+	else
+		printf 'mirco> '
+	fi
+	IFS= read -r line || break
+	case "$line" in
+	*\\)
+		printf '%s\n' "${line%\\}" >> "$input"
+		continue
+		;;
+	esac
+	printf '%s\n' "$line" >> "$input"
+	if grep -q '[^[:space:]]' "$input"; then
+		answer "$input"
+	fi
+	: > "$input"
+done
+echo

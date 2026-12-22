@@ -1,0 +1,59 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+"""
+Functions of Mirco callable from C and so from Python through ctypes, over vectors given as bytes.
+
+- A vector crosses as its bytes, each Float64 eight bytes little endian, as numpy.ndarray.tobytes writes them.
+- A count of bytes that is no multiple of 8, or two vectors of different lengths, give a NaN rather than a guess.
+- A result is written into memory of the caller, whose length the caller passes; a length too short for the result gives false.
+
+    let d: Float64 := dotBytes(a, b);
+"""
+module Mirco.Export is
+    """
+    The dot product of two vectors of the same length; a NaN for bytes that are no such vectors.
+    No contract: no precondition, since bytes that are no two vectors of the same length give a NaN; a C caller gets the NaN, never a stop.
+    """
+    generic [R: Region, S: Region]
+    function dotBytes(a: Span[Nat8, R], b: Span[Nat8, S]): Float64;
+
+    """
+    The mean of a vector; a NaN for no element or bytes that are no vector.
+    No contract: no precondition, since bytes that are no vector give a NaN; a C caller gets the NaN, never a stop.
+    """
+    generic [R: Region]
+    function meanBytes(values: Span[Nat8, R]): Float64;
+
+    """
+    The standard deviation of a vector with ddof; a NaN where there are not more elements than ddof.
+    No contract: no precondition, since bytes that are no vector, or not more elements than ddof, give a NaN; a C caller gets the NaN, never a stop.
+    """
+    generic [R: Region]
+    function deviationBytes(values: Span[Nat8, R], ddof: Index): Float64;
+
+    """
+    Writes the product of the matrix a of rows by inner and b of inner by cols into out, row-major; false,
+    and nothing written, when the length of a, b or out does not fit.  out_len is the length of out in bytes,
+    which must be at least 8 times rows times cols.  True only for rows, inner and cols above 0, a and b of
+    8 times rows times inner and 8 times inner times cols bytes, and an out_len of at least 8 times rows
+    times cols bytes.
+    A C caller passes the length of out twice, once as the length of the span and once as out_len: a body
+    reads no length of a writable span without using it up (spanWriteLength(out), then a write into out, is
+    H4008), so out_len carries the measure.  An out_len above the length of out is a lie of the caller: the
+    check of every index then stops the programme at the first byte beyond out, and nothing beyond it is
+    written.
+    rows, inner and cols are checked against the lengths of a, b and out_len by division before any product
+    of them is formed, so counts whose product overflows an Index give false, never an Overflow.
+    No contract: no requires, since a C caller gets false for counts that do not fit, never a stop; the ensures name what a true means.
+    """
+    generic [R: Region, S: Region, Q: Region]
+    function matmulBytes(a: Span[Nat8, R], b: Span[Nat8, S], rows: Index, inner: Index, cols: Index, out: Span![Nat8, Q], out_len: Index): Bool
+        ensures (not result) or ((rows > 0) and (inner > 0) and (cols > 0))
+        ensures (not result) or ((spanLength(a) = (8 * (rows * inner))) and (spanLength(b) = (8 * (inner * cols))))
+        ensures (not result) or ((out_len / 8) >= (rows * cols));
+end module.

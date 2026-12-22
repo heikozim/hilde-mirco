@@ -1,0 +1,1815 @@
+--
+-- Part of Hilde, under the Apache License v2.0 with LLVM Exceptions.
+-- See LICENSE file for details.
+--
+-- SPDX-FileCopyrightText: 2026 Heiko Zimmermann
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+import Standard.Buffer (Buffer, allocateEmpty, insertBack, destroyFree, wholeSpan);
+import Standard.String (String, asSpan, destroyString);
+import Standard.StringBuilder (StringBuilder, makeStringBuilder, writeString, finalize);
+import Standard.Text (equal, formatNat);
+import Standard.File (
+    FileDescriptor,
+    Command,
+    Running,
+    Process,
+    ProcessStatus,
+    makeCommand,
+    addArgument,
+    spawnProcess,
+    waitProcess,
+    exitCode,
+    readAll,
+    closeFile,
+    environmentValue
+);
+import Standard.Png (PngError, Image, decodePng, imageWidth, imageHeight, imagePixels, destroyImage);
+import Standard.Utf8 (isValid);
+import Standard.Bits (float64FromBits);
+import Mirco.Element (Element);
+import Mirco.Array (NdArray, fromSpan, destroyNdArray);
+import Mirco.Math (power);
+import Mirco.Yompi (
+    Figure,
+    figure,
+    destroyFigure,
+    seriesCount,
+    setTitle,
+    setXLabel,
+    setYLabel,
+    addLine,
+    addScatter,
+    addHistogram,
+    setCategories,
+    addBars,
+    setStacked,
+    setHorizontal,
+    setColors,
+    addArea,
+    setLegend,
+    setDark,
+    setPie,
+    setHeatmap,
+    renderSvg,
+    renderPng
+);
+import Standard.Testing (assertTrue);
+
+module body Mirco.Yompi.Test is
+    -- Whether this run is the child that refusedInChild started for word.
+    function asChild(word: Span[Nat8, Static]): Bool is
+        case environmentValue("MIRCO_REFUSE") of
+            when Some(value as text: String) do
+                let child: Bool := equal(asSpan(&text), word);
+                destroyString(text);
+                return child;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- Whether the test programme can start itself again, through the
+    -- /proc/<pid>/exe of Linux; elsewhere a refusal test does not run.
+    function childCanRun(): Bool is
+        let command: Command := addArgument(addArgument(makeCommand("/bin/sh"), "-c"), "[ -x \"/proc/$PPID/exe\" ]");
+        case spawnProcess(command) of
+            when Some(value as running: Running) do
+                let { process: Process, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } := running;
+                let closed_input: Bool := closeFile(input);
+                let status: ProcessStatus := waitProcess(process);
+                let closed_output: Bool := closeFile(output);
+                let closed_errors: Bool := closeFile(errors);
+                return exitCode(status) = 0;
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- Whether the test programme, started again for the test named test
+    -- with MIRCO_REFUSE set to word, stopped with an exit other than 0 and
+    -- words on its standard error.
+    function refusedInChild(test: Span[Nat8, Static], word: Span[Nat8, Static], words: Span[Nat8, Static]): Bool is
+        let command: Command := addArgument(addArgument(addArgument(addArgument(makeCommand("/bin/sh"), "-c"), "MIRCO_REFUSE=\"$1\" exec \"/proc/$PPID/exe\" \"$0\""), test), word);
+        case spawnProcess(command) of
+            when Some(value as running: Running) do
+                var { process: Process, input: FileDescriptor, output: FileDescriptor, errors: FileDescriptor } := running;
+                let closed_input: Bool := closeFile(input);
+                var seen: Bool := false;
+                case readAll(&!errors) of
+                    when Some(value as text: String) do
+                        seen := contains(asSpan(&text), words);
+                        destroyString(text);
+                    when None do
+                        seen := false;
+                end case;
+                let status: ProcessStatus := waitProcess(process);
+                let closed_output: Bool := closeFile(output);
+                let closed_errors: Bool := closeFile(errors);
+                return seen and (exitCode(status) /= 0);
+            when None do
+                return false;
+        end case;
+    end;
+
+    -- True when needle occurs in hay.
+    generic [R: Region]
+    function contains(hay: Span[Nat8, R], needle: Span[Nat8, Static]): Bool is
+        if spanLength(needle) > spanLength(hay) then
+            return false;
+        end if;
+        var at: Index := 0;
+        while at <= (spanLength(hay) - spanLength(needle)) do
+            if equal(spanPart(hay, at, spanLength(needle)), needle) then
+                return true;
+            end if;
+            at := at + 1;
+        end while;
+        return false;
+    end;
+
+    generic [R: Region]
+    function byteAt(image: &[Image, R], at: Index): Nat8 is
+        let pixels: Span[Nat8, R] := imagePixels(image);
+        return pixels[at];
+    end;
+
+    -- The byte of the column at, in row y of the image, at channel of its colour.
+    generic [R: Region]
+    function pixelByte(image: &[Image, R], at: Index, y: Index, channel: Index): Nat8 is
+        let width: Index := imageWidth(image);
+        return byteAt(image, ((3 * ((y * width) + at)) + channel));
+    end;
+
+    -- True when the column at, in row y of the image, holds the blue 1f77b4.
+    generic [R: Region]
+    function blueAt(image: &[Image, R], at: Index, y: Index): Bool is
+        return (pixelByte(image, at, y, 0) = 31) and ((pixelByte(image, at, y, 1) = 119) and (pixelByte(image, at, y, 2) = 180));
+    end;
+
+    -- The count i as a Nat64, for the names of longNames.
+    function numberOf(i: Index): Nat64 is
+        case toNat64(i) of
+            when Some(value as v: Nat64) do
+                return v;
+            when None do
+                return 0;
+        end case;
+    end;
+
+    -- The names "Messreihe Nummer 1" to "Messreihe Nummer n", one to a line.
+    function longNames(n: Index): String is
+        var b: StringBuilder := makeStringBuilder();
+        var i: Index := 1;
+        while i <= n do
+            if i > 1 then
+                writeString(&!b, "\n");
+            end if;
+            writeString(&!b, "Messreihe Nummer ");
+            let number: String := formatNat(numberOf(i));
+            writeString(&!b, asSpan(&number));
+            destroyString(number);
+            i := i + 1;
+        end while;
+        return finalize(b);
+    end;
+
+    function vector(a: Float64, b: Float64, c: Float64): NdArray[Float64] is
+        var values: Buffer[Float64] := allocateEmpty();
+        insertBack(&!values, a);
+        insertBack(&!values, b);
+        insertBack(&!values, c);
+        var shape: Buffer[Index] := allocateEmpty();
+        insertBack(&!shape, 3);
+        let made: NdArray[Float64] := fromSpan(wholeSpan(&shape), wholeSpan(&values));
+        destroyFree(shape);
+        destroyFree(values);
+        return made;
+    end;
+
+    -- A line from 0 to 4 in x and from 0 to 0.5 in y, in the blue 1f77b4.
+    function lineFigure(): Figure is
+        var f: Figure := figure(640, 480);
+        let x: NdArray[Float64] := vector(0.0, 2.0, 4.0);
+        let y: NdArray[Float64] := vector(0.0, 0.5, 0.25);
+        addLine(&!f, &x, &y, 2062260);
+        setTitle(&!f, "a & b");
+        setXLabel(&!f, "time");
+        setYLabel(&!f, "level");
+        destroyNdArray(x);
+        destroyNdArray(y);
+        return f;
+    end;
+
+    function testSvgOfALine(): Unit is
+        let f: Figure := lineFigure();
+        assertTrue(seriesCount(&f) = 1, "one series");
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), "<svg xmlns='http://www.w3.org/2000/svg' width='640' height='480'"), "the root element");
+        assertTrue(contains(asSpan(&svg), "<polyline fill='none' stroke-width='1.5' stroke='#1f77b4'"), "the line in its colour");
+        assertTrue(contains(asSpan(&svg), ">a &amp; b</text>"), "the title, escaped");
+        assertTrue(contains(asSpan(&svg), ">4</text>") and contains(asSpan(&svg), ">0.3</text>"), "ticks of x by 1 and of y by 0.1");
+        assertTrue(not contains(asSpan(&svg), "0.30000000000000004"), "no tick with the error of the float");
+        assertTrue(contains(asSpan(&svg), "rotate(-90)") and contains(asSpan(&svg), ">level</text>"), "the label of y");
+        let again: String := renderSvg(&f);
+        assertTrue(equal(asSpan(&svg), asSpan(&again)), "the same figure gives the same bytes");
+        destroyString(again);
+        destroyString(svg);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    function testHistogramAndHeatmap(): Unit is
+        var f: Figure := figure(300, 200);
+        let values: NdArray[Float64] := vector(1.0, 2.0, 2.5);
+        addHistogram(&!f, &values, 3, 16744206);
+        assertTrue(seriesCount(&f) = 1, "the histogram is one series");
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), "fill='#ff7f0e'"), "bars in their colour");
+        destroyString(svg);
+        destroyFigure(f);
+        var h: Figure := figure(300, 200);
+        var cells: Buffer[Float64] := allocateEmpty();
+        insertBack(&!cells, 0.0);
+        insertBack(&!cells, 1.0);
+        insertBack(&!cells, 2.0);
+        insertBack(&!cells, 3.0);
+        var shape: Buffer[Index] := allocateEmpty();
+        insertBack(&!shape, 2);
+        insertBack(&!shape, 2);
+        let m: NdArray[Float64] := fromSpan(wholeSpan(&shape), wholeSpan(&cells));
+        setHeatmap(&!h, &m);
+        assertTrue(seriesCount(&h) = 1, "the heatmap counts as one");
+        let hs: String := renderSvg(&h);
+        assertTrue(contains(asSpan(&hs), "fill='#440154'") and contains(asSpan(&hs), "fill='#fde725'"), "dark blue and yellow at the ends");
+        destroyString(hs);
+        destroyFigure(h);
+        destroyNdArray(m);
+        destroyNdArray(values);
+        destroyFree(cells);
+        destroyFree(shape);
+        return nil;
+    end;
+
+    -- One point in the middle of a figure of 200 by 150: the plot spans
+    -- 70 to 180 and 40 to 95, so the point is drawn around 125, 68.
+    function testPng(): Unit is
+        var f: Figure := figure(200, 150);
+        let x: NdArray[Float64] := vector(1.0, 1.0, 1.0);
+        let y: NdArray[Float64] := vector(5.0, 5.0, 5.0);
+        addScatter(&!f, &x, &y, 14423100);
+        let png: String := renderPng(&f);
+        assertTrue(contains(asSpan(&png), "PNG"), "the signature of PNG");
+        case decodePng(asSpan(&png), 100000) of
+            when Right(right as image: Image) do
+                assertTrue(imageWidth(&image) = 200, "200 wide");
+                let at: Index := 3 * ((68 * 200) + 125);
+                assertTrue((byteAt(&image, at) = 220) and (byteAt(&image, at + 1) = 20) and (byteAt(&image, at + 2) = 60), "the point in crimson");
+                assertTrue((byteAt(&image, 0) = 255) and (byteAt(&image, 1) = 255) and (byteAt(&image, 2) = 255), "white at the corner");
+                let axis: Index := 3 * ((95 * 200) + 120);
+                assertTrue((byteAt(&image, axis) = 0) and (byteAt(&image, axis + 1) = 0), "the axis of x in black");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the image is read back");
+        end case;
+        let again: String := renderPng(&f);
+        assertTrue(equal(asSpan(&png), asSpan(&again)), "the same image gives the same bytes");
+        destroyString(again);
+        destroyString(png);
+        destroyFigure(f);
+        destroyNdArray(x);
+        destroyNdArray(y);
+        return nil;
+    end;
+    -- The black pixels of the rows top to bottom of the image.
+    generic [R: Region]
+    function blackIn(image: &[Image, R], width: Index, top: Index, bottom: Index): Index is
+        var n: Index := 0;
+        var y: Index := top;
+        while y <= bottom do
+            var x: Index := 0;
+            while x < width do
+                if byteAt(image, 3 * ((y * width) + x)) = 0 then
+                    n := n + 1;
+                end if;
+                x := x + 1;
+            end while;
+            y := y + 1;
+        end while;
+        return n;
+    end;
+
+    -- The title, drawn in the pixel font two pixels to the pixel, blackens
+    -- the rows 8 to 21; without it they stay white.  The numbers of the
+    -- ticks blacken the rows below the axis of x.
+    function testPngText(): Unit is
+        var f: Figure := figure(200, 150);
+        let x: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        let y: NdArray[Float64] := vector(5.0, 6.0, 7.0);
+        addLine(&!f, &x, &y, 0);
+        let plain: String := renderPng(&f);
+        setTitle(&!f, "Mirco");
+        setYLabel(&!f, "y");
+        let titled: String := renderPng(&f);
+        case decodePng(asSpan(&plain), 100000) of
+            when Right(right as image: Image) do
+                assertTrue(blackIn(&image, 200, 8, 21) = 0, "no title, no black above the plot");
+                assertTrue(blackIn(&image, 200, 104, 112) > 0, "the numbers of the ticks of x");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the plain image is read back");
+        end case;
+        case decodePng(asSpan(&titled), 100000) of
+            when Right(right as image: Image) do
+                assertTrue(blackIn(&image, 200, 8, 21) > 40, "the title in black");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the titled image is read back");
+        end case;
+        destroyString(plain);
+        destroyString(titled);
+        destroyFigure(f);
+        destroyNdArray(x);
+        destroyNdArray(y);
+        return nil;
+    end;
+
+    -- A vector of n values 0, 1, 2 and so on.
+    function ramp(n: Index): NdArray[Float64] is
+        var values: Buffer[Float64] := allocateEmpty();
+        var v: Float64 := 0.0;
+        var i: Index := 0;
+        while i < n do
+            insertBack(&!values, v);
+            v := v + 1.0;
+            i := i + 1;
+        end while;
+        var shape: Buffer[Index] := allocateEmpty();
+        insertBack(&!shape, n);
+        let made: NdArray[Float64] := fromSpan(wholeSpan(&shape), wholeSpan(&values));
+        destroyFree(shape);
+        destroyFree(values);
+        return made;
+    end;
+
+    -- A matrix of 2 by 3 values.
+    function grid(): NdArray[Float64] is
+        var values: Buffer[Float64] := allocateEmpty();
+        insertBack(&!values, 1.0);
+        insertBack(&!values, 2.0);
+        insertBack(&!values, 3.0);
+        insertBack(&!values, 4.0);
+        insertBack(&!values, 5.0);
+        insertBack(&!values, 6.0);
+        var shape: Buffer[Index] := allocateEmpty();
+        insertBack(&!shape, 2);
+        insertBack(&!shape, 3);
+        let made: NdArray[Float64] := fromSpan(wholeSpan(&shape), wholeSpan(&values));
+        destroyFree(shape);
+        destroyFree(values);
+        return made;
+    end;
+
+    function figureOf(width: Index, height: Index): Unit is
+        let f: Figure := figure(width, height);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- A line, or a scatter when line is false, of 3 values in x and n in y.
+    function pointsOf(line: Bool, n: Index, color: Nat32): Unit is
+        var f: Figure := figure(640, 480);
+        let x: NdArray[Float64] := ramp(3);
+        let y: NdArray[Float64] := ramp(n);
+        if line then
+            addLine(&!f, &x, &y, color);
+        else
+            addScatter(&!f, &x, &y, color);
+        end if;
+        assertTrue(seriesCount(&f) = 1, "one series added");
+        destroyNdArray(x);
+        destroyNdArray(y);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    function histogramOf(bins: Index, color: Nat32): Unit is
+        var f: Figure := figure(640, 480);
+        let values: NdArray[Float64] := ramp(5);
+        addHistogram(&!f, &values, bins, color);
+        assertTrue(seriesCount(&f) = 1, "one histogram added");
+        destroyNdArray(values);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- A heatmap of the 2 by 3 grid, or of a vector when matrix is false.
+    function heatmapOf(matrix: Bool): Unit is
+        var f: Figure := figure(640, 480);
+        if matrix then
+            let m: NdArray[Float64] := grid();
+            setHeatmap(&!f, &m);
+            destroyNdArray(m);
+        else
+            let v: NdArray[Float64] := ramp(3);
+            setHeatmap(&!f, &v);
+            destroyNdArray(v);
+        end if;
+        assertTrue(seriesCount(&f) = 1, "a heatmap counts as one series");
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- A figure of 99 or 10001 pixels either way, a line and a scatter of 3
+    -- values in x and 2 in y or in the colour 16777216, a histogram of 0 or
+    -- 10001 bins or in the colour 16777216 and a heatmap of a vector are
+    -- refused by the requires.  The fitting calls at the bounds are taken.
+    function testRefusals(): Unit is
+        if asChild("figureNarrow") then
+            figureOf(99, 480);
+            return nil;
+        end if;
+        if asChild("figureWide") then
+            figureOf(10001, 480);
+            return nil;
+        end if;
+        if asChild("figureLow") then
+            figureOf(640, 99);
+            return nil;
+        end if;
+        if asChild("figureHigh") then
+            figureOf(640, 10001);
+            return nil;
+        end if;
+        if asChild("lineOtherCount") then
+            pointsOf(true, 2, 0);
+            return nil;
+        end if;
+        if asChild("lineColor") then
+            pointsOf(true, 3, 16777216);
+            return nil;
+        end if;
+        if asChild("scatterOtherCount") then
+            pointsOf(false, 2, 0);
+            return nil;
+        end if;
+        if asChild("scatterColor") then
+            pointsOf(false, 3, 16777216);
+            return nil;
+        end if;
+        if asChild("histogramNoBins") then
+            histogramOf(0, 0);
+            return nil;
+        end if;
+        if asChild("histogramTooManyBins") then
+            histogramOf(10001, 0);
+            return nil;
+        end if;
+        if asChild("histogramColor") then
+            histogramOf(4, 16777216);
+            return nil;
+        end if;
+        if asChild("heatmapVector") then
+            heatmapOf(false);
+            return nil;
+        end if;
+        if asChild("legendNoRoom") then
+            legendWithoutRoom();
+            return nil;
+        end if;
+        if asChild("fits") then
+            figureOf(100, 100);
+            figureOf(10000, 10000);
+            pointsOf(true, 3, 16777215);
+            pointsOf(false, 3, 16777215);
+            histogramOf(1, 16777215);
+            histogramOf(10000, 0);
+            heatmapOf(true);
+            return nil;
+        end if;
+        assertTrue(childCanRun(), "the test programme starts itself again through /proc/<pid>/exe; without it this test did not run");
+        assertTrue(refusedInChild("testRefusals", "figureNarrow", "contract violated: the requires"), "a figure 99 pixels wide is refused by the requires");
+        assertTrue(refusedInChild("testRefusals", "figureWide", "contract violated: the requires"), "a figure 10001 pixels wide is refused by the requires");
+        assertTrue(refusedInChild("testRefusals", "figureLow", "contract violated: the requires"), "a figure 99 pixels high is refused by the requires");
+        assertTrue(refusedInChild("testRefusals", "figureHigh", "contract violated: the requires"), "a figure 10001 pixels high is refused by the requires");
+        assertTrue(refusedInChild("testRefusals", "lineOtherCount", "contract violated: the requires"), "a line of 3 x and 2 y is refused by the requires");
+        assertTrue(refusedInChild("testRefusals", "lineColor", "contract violated: the requires"), "a line in the colour 16777216 is refused by the requires");
+        assertTrue(refusedInChild("testRefusals", "scatterOtherCount", "contract violated: the requires"), "a scatter of 3 x and 2 y is refused by the requires");
+        assertTrue(refusedInChild("testRefusals", "scatterColor", "contract violated: the requires"), "a scatter in the colour 16777216 is refused by the requires");
+        assertTrue(refusedInChild("testRefusals", "histogramNoBins", "contract violated: the requires"), "a histogram of 0 bins is refused by the requires");
+        assertTrue(refusedInChild("testRefusals", "histogramTooManyBins", "contract violated: the requires"), "a histogram of 10001 bins is refused by the requires");
+        assertTrue(refusedInChild("testRefusals", "histogramColor", "contract violated: the requires"), "a histogram in the colour 16777216 is refused by the requires");
+        assertTrue(refusedInChild("testRefusals", "heatmapVector", "contract violated: the requires"), "a heatmap of a vector is refused by the requires");
+        assertTrue(not refusedInChild("testRefusals", "fits", "contract violated"), "fitting calls break no contract");
+        assertTrue(not refusedInChild("testRefusals", "fits", "Mirco"), "fitting calls are taken");
+        return nil;
+    end;
+
+    -- The count of the occurrences of needle in hay.
+    generic [R: Region]
+    function countOf(hay: Span[Nat8, R], needle: Span[Nat8, Static]): Index is
+        var n: Index := 0;
+        var at: Index := 0;
+        while (at + spanLength(needle)) <= spanLength(hay) do
+            if equal(spanPart(hay, at, spanLength(needle)), needle) then
+                n := n + 1;
+                at := at + spanLength(needle);
+            else
+                at := at + 1;
+            end if;
+        end while;
+        return n;
+    end;
+
+    -- A vector of two values.
+    function pair(a: Float64, b: Float64): NdArray[Float64] is
+        var values: Buffer[Float64] := allocateEmpty();
+        insertBack(&!values, a);
+        insertBack(&!values, b);
+        var shape: Buffer[Index] := allocateEmpty();
+        insertBack(&!shape, 2);
+        let made: NdArray[Float64] := fromSpan(wholeSpan(&shape), wholeSpan(&values));
+        destroyFree(shape);
+        destroyFree(values);
+        return made;
+    end;
+
+    -- A figure of the three categories Alpha, Beta and Gamma, with the rows
+    -- of bars row_a in blue and, when second, row_b in orange.
+    function categoryFigure(stacked: Bool, second: Bool, row_a: NdArray[Float64], row_b: NdArray[Float64]): Figure is
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "Alpha\nBeta\nGamma");
+        setStacked(&!f, stacked);
+        addBars(&!f, &row_a, 2062260);
+        if second then
+            addBars(&!f, &row_b, 16744206);
+        end if;
+        destroyNdArray(row_a);
+        destroyNdArray(row_b);
+        return f;
+    end;
+
+    -- A figure without the bars, the line and the labels of lineFigure,
+    -- gives the svg it gave before the categories came, byte for byte.
+    function testSvgUnchanged(): Unit is
+        let f: Figure := lineFigure();
+        let svg: String := renderSvg(&f);
+        assertTrue(equal(asSpan(&svg), "<svg xmlns='http://www.w3.org/2000/svg' width='640' height='480' viewBox='0 0 640 480'>\n<rect x='0' y='0' width='640' height='480' fill='#ffffff'/>\n<polyline fill='none' stroke-width='1.5' stroke='#1f77b4' points='95,407.5 345,57.5 595,232.5'/>\n<line x1='70' y1='425' x2='620' y2='425' stroke='#000000'/>\n<line x1='70' y1='40' x2='70' y2='425' stroke='#000000'/>\n<line x1='95' y1='425' x2='95' y2='430' stroke='#000000'/>\n<text x='95' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>0</text>\n<line x1='220' y1='425' x2='220' y2='430' stroke='#000000'/>\n<text x='220' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>1</text>\n<line x1='345' y1='425' x2='345' y2='430' stroke='#000000'/>\n<text x='345' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>2</text>\n<line x1='470' y1='425' x2='470' y2='430' stroke='#000000'/>\n<text x='470' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>3</text>\n<line x1='595' y1='425' x2='595' y2='430' stroke='#000000'/>\n<text x='595' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>4</text>\n<line x1='65' y1='407.5' x2='70' y2='407.5' stroke='#000000'/>\n<text x='62' y='411.5' font-family='sans-serif' font-size='11' text-anchor='end'>0</text>\n<line x1='65' y1='337.5' x2='70' y2='337.5' stroke='#000000'/>\n<text x='62' y='341.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.1</text>\n<line x1='65' y1='267.5' x2='70' y2='267.5' stroke='#000000'/>\n<text x='62' y='271.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.2</text>\n<line x1='65' y1='197.5' x2='70' y2='197.5' stroke='#000000'/>\n<text x='62' y='201.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.3</text>\n<line x1='65' y1='127.5' x2='70' y2='127.5' stroke='#000000'/>\n<text x='62' y='131.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.4</text>\n<line x1='65' y1='57.5' x2='70' y2='57.5' stroke='#000000'/>\n<text x='62' y='61.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.5</text>\n<text x='320' y='24' font-family='sans-serif' font-size='16' text-anchor='middle'>a &amp; b</text>\n<text x='345' y='468' font-family='sans-serif' font-size='13' text-anchor='middle'>time</text>\n<text transform='translate(18,232.5) rotate(-90)' font-family='sans-serif' font-size='13' text-anchor='middle'>level</text>\n</svg>\n"), "the svg of a line is the one it was before the categories");
+        destroyString(svg);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- Three categories with two rows: six bars and three names, and no
+    -- number of the axis of x.
+    function testBarsOverCategories(): Unit is
+        let a: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        let b: NdArray[Float64] := vector(2.0, 2.0, 1.0);
+        let f: Figure := categoryFigure(false, true, a, b);
+        assertTrue(seriesCount(&f) = 2, "two rows of bars");
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<rect ") = 7, "six bars and the background");
+        assertTrue(countOf(asSpan(&svg), "fill='#1f77b4'") = 3, "three bars of the first row");
+        assertTrue(countOf(asSpan(&svg), "fill='#ff7f0e'") = 3, "three bars of the second row");
+        assertTrue(contains(asSpan(&svg), ">Alpha</text>") and contains(asSpan(&svg), ">Beta</text>") and contains(asSpan(&svg), ">Gamma</text>"), "three names under their groups");
+        assertTrue(countOf(asSpan(&svg), "text-anchor='middle'") = 3, "the names stand instead of the numbers of x");
+        destroyString(svg);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- 1 and 2 side by side hold 2, stacked hold 3; stacked the two bars of
+    -- a group share one bar's width and stand one on the other.
+    function testStackedAxis(): Unit is
+        let one: NdArray[Float64] := vector(1.0, 1.0, 1.0);
+        let two: NdArray[Float64] := vector(2.0, 2.0, 2.0);
+        let side: Figure := categoryFigure(false, true, one, two);
+        let side_svg: String := renderSvg(&side);
+        assertTrue(contains(asSpan(&side_svg), ">2</text>") and not contains(asSpan(&side_svg), ">3</text>"), "side by side the axis holds 2");
+        destroyString(side_svg);
+        destroyFigure(side);
+        let one_again: NdArray[Float64] := vector(1.0, 1.0, 1.0);
+        let two_again: NdArray[Float64] := vector(2.0, 2.0, 2.0);
+        let stacked: Figure := categoryFigure(true, true, one_again, two_again);
+        let svg: String := renderSvg(&stacked);
+        assertTrue(contains(asSpan(&svg), ">3</text>"), "stacked the axis holds 1 + 2 = 3");
+        assertTrue(contains(asSpan(&svg), "<rect x='88.33' y='296.67' width='146.67' height='128.33' fill='#1f77b4'/>"), "the bar of 1 at the zero line");
+        assertTrue(contains(asSpan(&svg), "<rect x='88.33' y='40' width='146.67' height='256.67' fill='#ff7f0e'/>"), "the bar of 2 on top of it");
+        destroyString(svg);
+        destroyFigure(stacked);
+        return nil;
+    end;
+
+    -- A negative value gives a bar below the zero line; stacked, the
+    -- negative values are summed apart from the positive.
+    function testNegativeBars(): Unit is
+        let a: NdArray[Float64] := vector(2.0, 0.0 - 1.0, 4.0);
+        let zero: NdArray[Float64] := vector(0.0, 0.0, 0.0);
+        let f: Figure := categoryFigure(false, false, a, zero);
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), "<rect x='271.67' y='348' width='146.67' height='77' fill='#1f77b4'/>"), "the bar of -1 below the zero line");
+        assertTrue(not contains(asSpan(&svg), "height='-"), "no bar of a negative height");
+        destroyString(svg);
+        destroyFigure(f);
+        let p: NdArray[Float64] := vector(2.0, 0.0 - 1.0, 4.0);
+        let q: NdArray[Float64] := vector(0.0 - 1.0, 3.0, 0.0 - 2.0);
+        let stacked: Figure := categoryFigure(true, true, p, q);
+        let stacked_svg: String := renderSvg(&stacked);
+        assertTrue(contains(asSpan(&stacked_svg), ">-2</text>"), "the axis holds the sum of the negative values, -2");
+        assertTrue(contains(asSpan(&stacked_svg), ">4</text>"), "the axis holds the largest positive sum, 4");
+        assertTrue(contains(asSpan(&stacked_svg), "<rect x='88.33' y='296.67' width='146.67' height='64.17' fill='#ff7f0e'/>"), "the -1 on the zero line");
+        destroyString(stacked_svg);
+        destroyFigure(stacked);
+        return nil;
+    end;
+
+    -- A NaN gives no bar, a row shorter than the categories leaves the last
+    -- categories without one, and neither stops the drawing.
+    function testNaNAndShorterRow(): Unit is
+        let nan: Float64 := float64FromBits(9221120237041090560);
+        let a: NdArray[Float64] := vector(1.0, nan, 3.0);
+        let b: NdArray[Float64] := pair(4.0, 5.0);
+        let f: Figure := categoryFigure(false, true, a, b);
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<rect ") = 5, "two bars of the first row and two of the second, and the background");
+        assertTrue(contains(asSpan(&svg), ">Gamma</text>"), "the name of the category stays");
+        destroyString(svg);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- A name with an ampersand and angle brackets is escaped in the svg.
+    function testEscapedCategoryName(): Unit is
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "A & <B>\nother");
+        let a: NdArray[Float64] := pair(1.0, 2.0);
+        addBars(&!f, &a, 2062260);
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), ">A &amp; &lt;B&gt;</text>"), "the name escaped");
+        assertTrue(not contains(asSpan(&svg), "<B>"), "no raw angle bracket");
+        destroyString(svg);
+        destroyNdArray(a);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- The PNG of bars over categories is a PNG, and the same figure gives
+    -- the same bytes twice.
+    function testPngBars(): Unit is
+        let a: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        let b: NdArray[Float64] := vector(2.0, 2.0, 1.0);
+        let f: Figure := categoryFigure(true, true, a, b);
+        let png: String := renderPng(&f);
+        assertTrue(contains(asSpan(&png), "PNG"), "the signature of PNG");
+        let again: String := renderPng(&f);
+        assertTrue(equal(asSpan(&png), asSpan(&again)), "the same figure gives the same image twice");
+        destroyString(again);
+        destroyString(png);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- The control: the count of case 2 falls when one row is missing.
+    function testBarCountControl(): Unit is
+        let a: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        let b: NdArray[Float64] := vector(2.0, 2.0, 1.0);
+        let two_rows: Figure := categoryFigure(false, true, a, b);
+        let two_svg: String := renderSvg(&two_rows);
+        let with_two: Index := countOf(asSpan(&two_svg), "<rect ");
+        destroyString(two_svg);
+        destroyFigure(two_rows);
+        let c: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        let d: NdArray[Float64] := vector(0.0, 0.0, 0.0);
+        let one_row: Figure := categoryFigure(false, false, c, d);
+        let one_svg: String := renderSvg(&one_row);
+        let with_one: Index := countOf(asSpan(&one_svg), "<rect ");
+        destroyString(one_svg);
+        destroyFigure(one_row);
+        assertTrue((with_two = 7) and (with_one = 4), "the count falls from seven to four when a row is missing");
+        return nil;
+    end;
+
+    -- A figure that uses none of addArea, setLegend and setDark gives the
+    -- svg of the base commit, byte for byte: a line with a title, and bars
+    -- over the three categories, side by side.
+    function testSvgUnchangedForAreas(): Unit is
+        let f: Figure := lineFigure();
+        let svg: String := renderSvg(&f);
+        assertTrue(equal(asSpan(&svg), "<svg xmlns='http://www.w3.org/2000/svg' width='640' height='480' viewBox='0 0 640 480'>\n<rect x='0' y='0' width='640' height='480' fill='#ffffff'/>\n<polyline fill='none' stroke-width='1.5' stroke='#1f77b4' points='95,407.5 345,57.5 595,232.5'/>\n<line x1='70' y1='425' x2='620' y2='425' stroke='#000000'/>\n<line x1='70' y1='40' x2='70' y2='425' stroke='#000000'/>\n<line x1='95' y1='425' x2='95' y2='430' stroke='#000000'/>\n<text x='95' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>0</text>\n<line x1='220' y1='425' x2='220' y2='430' stroke='#000000'/>\n<text x='220' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>1</text>\n<line x1='345' y1='425' x2='345' y2='430' stroke='#000000'/>\n<text x='345' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>2</text>\n<line x1='470' y1='425' x2='470' y2='430' stroke='#000000'/>\n<text x='470' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>3</text>\n<line x1='595' y1='425' x2='595' y2='430' stroke='#000000'/>\n<text x='595' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>4</text>\n<line x1='65' y1='407.5' x2='70' y2='407.5' stroke='#000000'/>\n<text x='62' y='411.5' font-family='sans-serif' font-size='11' text-anchor='end'>0</text>\n<line x1='65' y1='337.5' x2='70' y2='337.5' stroke='#000000'/>\n<text x='62' y='341.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.1</text>\n<line x1='65' y1='267.5' x2='70' y2='267.5' stroke='#000000'/>\n<text x='62' y='271.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.2</text>\n<line x1='65' y1='197.5' x2='70' y2='197.5' stroke='#000000'/>\n<text x='62' y='201.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.3</text>\n<line x1='65' y1='127.5' x2='70' y2='127.5' stroke='#000000'/>\n<text x='62' y='131.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.4</text>\n<line x1='65' y1='57.5' x2='70' y2='57.5' stroke='#000000'/>\n<text x='62' y='61.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.5</text>\n<text x='320' y='24' font-family='sans-serif' font-size='16' text-anchor='middle'>a &amp; b</text>\n<text x='345' y='468' font-family='sans-serif' font-size='13' text-anchor='middle'>time</text>\n<text transform='translate(18,232.5) rotate(-90)' font-family='sans-serif' font-size='13' text-anchor='middle'>level</text>\n</svg>\n"), "the svg of a line is the one the base commit gave");
+        destroyString(svg);
+        destroyFigure(f);
+        let a: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        let b: NdArray[Float64] := vector(2.0, 2.0, 1.0);
+        let bars: Figure := categoryFigure(false, true, a, b);
+        let bars_svg: String := renderSvg(&bars);
+        assertTrue(equal(asSpan(&bars_svg), "<svg xmlns='http://www.w3.org/2000/svg' width='640' height='480' viewBox='0 0 640 480'>\n<rect x='0' y='0' width='640' height='480' fill='#ffffff'/>\n<rect x='88.33' y='296.67' width='73.33' height='128.33' fill='#1f77b4'/>\n<rect x='271.67' y='168.33' width='73.33' height='256.67' fill='#1f77b4'/>\n<rect x='455' y='40' width='73.33' height='385' fill='#1f77b4'/>\n<rect x='161.67' y='168.33' width='73.33' height='256.67' fill='#ff7f0e'/>\n<rect x='345' y='168.33' width='73.33' height='256.67' fill='#ff7f0e'/>\n<rect x='528.33' y='296.67' width='73.33' height='128.33' fill='#ff7f0e'/>\n<line x1='70' y1='425' x2='620' y2='425' stroke='#000000'/>\n<line x1='70' y1='40' x2='70' y2='425' stroke='#000000'/>\n<line x1='161.67' y1='425' x2='161.67' y2='430' stroke='#000000'/>\n<text x='161.67' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>Alpha</text>\n<line x1='345' y1='425' x2='345' y2='430' stroke='#000000'/>\n<text x='345' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>Beta</text>\n<line x1='528.33' y1='425' x2='528.33' y2='430' stroke='#000000'/>\n<text x='528.33' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>Gamma</text>\n<line x1='65' y1='425' x2='70' y2='425' stroke='#000000'/>\n<text x='62' y='429' font-family='sans-serif' font-size='11' text-anchor='end'>0</text>\n<line x1='65' y1='360.83' x2='70' y2='360.83' stroke='#000000'/>\n<text x='62' y='364.83' font-family='sans-serif' font-size='11' text-anchor='end'>0.5</text>\n<line x1='65' y1='296.67' x2='70' y2='296.67' stroke='#000000'/>\n<text x='62' y='300.67' font-family='sans-serif' font-size='11' text-anchor='end'>1</text>\n<line x1='65' y1='232.5' x2='70' y2='232.5' stroke='#000000'/>\n<text x='62' y='236.5' font-family='sans-serif' font-size='11' text-anchor='end'>1.5</text>\n<line x1='65' y1='168.33' x2='70' y2='168.33' stroke='#000000'/>\n<text x='62' y='172.33' font-family='sans-serif' font-size='11' text-anchor='end'>2</text>\n<line x1='65' y1='104.17' x2='70' y2='104.17' stroke='#000000'/>\n<text x='62' y='108.17' font-family='sans-serif' font-size='11' text-anchor='end'>2.5</text>\n<line x1='65' y1='40' x2='70' y2='40' stroke='#000000'/>\n<text x='62' y='44' font-family='sans-serif' font-size='11' text-anchor='end'>3</text>\n</svg>\n"), "the svg of the bars is the one the base commit gave");
+        destroyString(bars_svg);
+        destroyFigure(bars);
+        return nil;
+    end;
+
+    -- A figure of the three categories and one area.
+    function areaFigure(): Figure is
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "Alpha\nBeta\nGamma");
+        let values: NdArray[Float64] := vector(1.0, 3.0, 2.0);
+        addArea(&!f, &values, 2062260);
+        destroyNdArray(values);
+        return f;
+    end;
+
+    -- One area: exactly one closed path, from the first value down to the
+    -- base line and back to the first value, and no rectangle but the
+    -- background.
+    function testAreaIsOnePath(): Unit is
+        let f: Figure := areaFigure();
+        assertTrue(seriesCount(&f) = 1, "the area is one series");
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<path ") = 1, "one path");
+        assertTrue(countOf(asSpan(&svg), " Z' fill='#1f77b4'/>") = 1, "the path is closed and filled in its colour");
+        assertTrue(contains(asSpan(&svg), "M 70,296.67 L 161.67,296.67 L 345,40 L 528.33,168.33 L 620,168.33 L 620,425 L 528.33,425 L 345,425 L 161.67,425 L 70,425 Z"), "the upper edge over the values and the lower edge on the base line");
+        assertTrue(countOf(asSpan(&svg), "<rect ") = 1, "no rectangle but the background");
+        assertTrue(contains(asSpan(&svg), "<rect x='0' y='0' width='640' height='480' fill='#ffffff'/>"), "the white ground");
+        destroyString(svg);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- Two stacked areas: the lower one reaches to 1, and the upper one
+    -- begins on its top, at the y of 1, not on the zero line.
+    function testStackedAreas(): Unit is
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "Alpha\nBeta\nGamma");
+        setStacked(&!f, true);
+        let one: NdArray[Float64] := vector(1.0, 1.0, 1.0);
+        let two: NdArray[Float64] := vector(2.0, 2.0, 2.0);
+        addArea(&!f, &one, 2062260);
+        addArea(&!f, &two, 16744206);
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<path ") = 2, "two areas");
+        assertTrue(contains(asSpan(&svg), "M 70,296.67 L 161.67,296.67 L 345,296.67 L 528.33,296.67 L 620,296.67 L 620,425"), "the lower area from 1 down to the zero line");
+        assertTrue(contains(asSpan(&svg), "M 70,40 L 161.67,40 L 345,40 L 528.33,40 L 620,40 L 620,296.67"), "the upper area begins on the top of the lower, at the y of 1");
+        assertTrue(countOf(asSpan(&svg), "L 620,296.67") = 2, "the base of the upper area is the top of the lower one");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(one);
+        destroyNdArray(two);
+        return nil;
+    end;
+
+    -- A NaN in the middle of the row breaks the area into two parts, each
+    -- closed down to the base line.
+    function testAreaBrokenByNaN(): Unit is
+        let nan: Float64 := float64FromBits(9221120237041090560);
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "Alpha\nBeta\nGamma");
+        let values: NdArray[Float64] := vector(1.0, nan, 3.0);
+        addArea(&!f, &values, 2062260);
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<path ") = 2, "two parts");
+        assertTrue(contains(asSpan(&svg), "M 70,296.67 L 161.67,296.67 L 253.33,296.67 L 253.33,425 L 161.67,425 L 70,425 Z"), "the part of Alpha, closed at the base line");
+        assertTrue(contains(asSpan(&svg), "M 436.67,40 L 528.33,40 L 620,40 L 620,425 L 528.33,425 L 436.67,425 Z"), "the part of Gamma, closed at the base line");
+        assertTrue(countOf(asSpan(&svg), " Z' fill='") = 2, "both parts are closed");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        return nil;
+    end;
+
+    -- The PNG of an area with NaN gaps paints the same area as the svg:
+    -- the part of a single value keeps the width of its group and is not
+    -- invisible, and a part reaches half a step past its last index.
+    function testPngAreaPartKeepsTheShoulder(): Unit is
+        let nan: Float64 := float64FromBits(9221120237041090560);
+        var f: Figure := figure(640, 480);
+        let values: NdArray[Float64] := vector(1.0, nan, 3.0);
+        addArea(&!f, &values, 2062260);
+        let png: String := renderPng(&f);
+        case decodePng(asSpan(&png), 1000000) of
+            when Right(right as image: Image) do
+                -- The x range is -0.5 to 2.5 over the columns 70 to 620: the
+                -- part of index 0 runs from 70 to 253.33 and the part of
+                -- index 2 from 436.67 to 620, the base line at 425.
+                assertTrue(blueAt(&image, 71, 424), "the first column of the part of index 0 is painted");
+                assertTrue(blueAt(&image, 253, 424), "the last column the shoulder of index 0 covers is painted, as in the svg");
+                assertTrue(not blueAt(&image, 254, 424), "the column behind the shoulder of index 0 is not painted");
+                assertTrue(blueAt(&image, 436, 424), "the column under the start of the shoulder of index 2 is painted");
+                assertTrue(blueAt(&image, 619, 424), "the last column of the part of index 2 is painted");
+                assertTrue(blueAt(&image, 500, 40) and not blueAt(&image, 500, 39), "the part of index 2 is painted up to its value and not above it");
+                assertTrue(not blueAt(&image, 435, 424), "the column in the gap is not painted");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the image is read back");
+        end case;
+        destroyString(png);
+        destroyFigure(f);
+        destroyNdArray(values);
+        -- A part of a single value between two NaN stays visible: the svg
+        -- fills the width between 70 and 620, and so does the PNG.
+        var single: Figure := figure(640, 480);
+        let lone: NdArray[Float64] := vector(nan, 5.0, nan);
+        addArea(&!single, &lone, 2062260);
+        let lone_svg: String := renderSvg(&single);
+        assertTrue(countOf(asSpan(&lone_svg), "<path ") = 1, "the svg draws the single value as one part");
+        destroyString(lone_svg);
+        let lone_png: String := renderPng(&single);
+        case decodePng(asSpan(&lone_png), 1000000) of
+            when Right(right as image: Image) do
+                assertTrue(blueAt(&image, 71, 424), "the single value is painted at the left edge");
+                assertTrue(blueAt(&image, 344, 424), "the single value is painted at its centre");
+                assertTrue(blueAt(&image, 619, 424), "the single value is painted at the right edge");
+                assertTrue(not blueAt(&image, 620, 424), "and not past the right edge");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the image is read back");
+        end case;
+        destroyString(lone_png);
+        destroyFigure(single);
+        destroyNdArray(lone);
+        -- The control: a row without a NaN is painted as it was, over the
+        -- whole width between the shoulders of its first and its last index.
+        var plain: Figure := figure(640, 480);
+        let three: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        addArea(&!plain, &three, 2062260);
+        let plain_png: String := renderPng(&plain);
+        case decodePng(asSpan(&plain_png), 1000000) of
+            when Right(right as image: Image) do
+                assertTrue(blueAt(&image, 71, 424), "the row without a NaN begins at the left edge");
+                assertTrue(blueAt(&image, 619, 424), "the row without a NaN ends at the right edge");
+                assertTrue(not blueAt(&image, 69, 424) and not blueAt(&image, 620, 424), "and no further");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the image is read back");
+        end case;
+        destroyString(plain_png);
+        destroyFigure(plain);
+        destroyNdArray(three);
+        return nil;
+    end;
+
+    -- A figure of the two categories Alpha and Beta with two areas and no
+    -- legend, for the control of the legend test.
+    function legendlessFigure(): Figure is
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "Alpha\nBeta");
+        let first: NdArray[Float64] := pair(1.0, 3.0);
+        let second: NdArray[Float64] := pair(2.0, 1.0);
+        addArea(&!f, &first, 2062260);
+        addArea(&!f, &second, 16744206);
+        destroyNdArray(first);
+        destroyNdArray(second);
+        return f;
+    end;
+
+    -- A legend of two names, the first with "<": both names escaped in the
+    -- svg, one colour field each, under the plot and never over the data.
+    function testLegendWithEscapedName(): Unit is
+        var f: Figure := legendlessFigure();
+        setLegend(&!f, "one <two>\nother");
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), ">one &lt;two&gt;</text>"), "the first name, escaped");
+        assertTrue(contains(asSpan(&svg), ">other</text>"), "the second name");
+        assertTrue(not contains(asSpan(&svg), "<two>"), "no raw angle bracket");
+        assertTrue(countOf(asSpan(&svg), "font-size='11' text-anchor='start'") = 2, "two names beside their fields");
+        assertTrue(countOf(asSpan(&svg), "width='10' height='10'") = 2, "two colour fields");
+        assertTrue(contains(asSpan(&svg), "width='10' height='10' fill='#1f77b4'") and contains(asSpan(&svg), "width='10' height='10' fill='#ff7f0e'"), "each field in the colour of its series");
+        assertTrue(contains(asSpan(&svg), "<rect x='70' y='410'"), "the legend stands under the plot, which ends at 379");
+        assertTrue(contains(asSpan(&svg), "L 620,379 L 482.5,379 L 207.5,379 L 70,379 Z"), "the plot grew shorter by the room of the legend");
+        destroyString(svg);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- The control of the legend: the check of the two names fails when one
+    -- of them is missing.  Two names give two colour fields and two
+    -- escaped entries; one name gives one of each, and the test above would
+    -- fail on its count.
+    function testLegendControl(): Unit is
+        var f: Figure := legendlessFigure();
+        setLegend(&!f, "one <two>\nother");
+        let two: String := renderSvg(&f);
+        let fields_two: Index := countOf(asSpan(&two), "width='10' height='10'");
+        let names_two: Index := countOf(asSpan(&two), "text-anchor='start'");
+        destroyString(two);
+        destroyFigure(f);
+        var g: Figure := legendlessFigure();
+        setLegend(&!g, "other");
+        let one: String := renderSvg(&g);
+        let fields_one: Index := countOf(asSpan(&one), "width='10' height='10'");
+        let names_one: Index := countOf(asSpan(&one), "text-anchor='start'");
+        assertTrue(not contains(asSpan(&one), ">one &lt;two&gt;</text>"), "the missing name is not in the svg");
+        destroyString(one);
+        destroyFigure(g);
+        assertTrue((fields_two = 2) and (names_two = 2) and (fields_one = 1) and (names_one = 1), "the count of the fields and names falls from two to one when a name is missing");
+        return nil;
+    end;
+
+    -- The dark figure: the ground 1e1e1e and the ink d4d4d4, and no text in
+    -- 000000; setDark(false) gives the figure of the base commit again.
+    function testDark(): Unit is
+        var g: Figure := areaFigure();
+        setDark(&!g, true);
+        let svg: String := renderSvg(&g);
+        assertTrue(contains(asSpan(&svg), "<rect x='0' y='0' width='640' height='480' fill='#1e1e1e'/>"), "the ground in 1e1e1e");
+        assertTrue(contains(asSpan(&svg), "stroke='#d4d4d4'") and contains(asSpan(&svg), "fill='#d4d4d4'"), "the axes and the text in d4d4d4");
+        assertTrue(contains(asSpan(&svg), "stroke='#3c3c3c'"), "the guide lines in 3c3c3c");
+        assertTrue(not contains(asSpan(&svg), "#000000"), "no black anywhere");
+        assertTrue(not contains(asSpan(&svg), "fill='#ffffff'"), "no white ground");
+        destroyString(svg);
+        destroyFigure(g);
+        -- setDark false gives the figure of case 1 back, byte for byte: the
+        -- line of lineFigure, which uses none of the new functions.
+        var line: Figure := lineFigure();
+        setDark(&!line, true);
+        setDark(&!line, false);
+        let back: String := renderSvg(&line);
+        let plain: Figure := lineFigure();
+        let plain_svg: String := renderSvg(&plain);
+        assertTrue(equal(asSpan(&back), asSpan(&plain_svg)), "setDark false gives the figure of case 1, the line and its labels");
+        assertTrue(not contains(asSpan(&back), "#d4d4d4") and not contains(asSpan(&back), "#1e1e1e") and not contains(asSpan(&back), "#3c3c3c"), "no dark colour is left");
+        destroyString(back);
+        destroyString(plain_svg);
+        destroyFigure(line);
+        destroyFigure(plain);
+        return nil;
+    end;
+
+    -- A legend whose names do not fit in one row breaks into further rows
+    -- under the plot, one row above the other, and never over the data.
+    function testLegendWraps(): Unit is
+        var f: Figure := figure(300, 240);
+        let a: NdArray[Float64] := vector(1.0, 3.0, 2.0);
+        let b: NdArray[Float64] := vector(2.0, 1.0, 3.0);
+        let c: NdArray[Float64] := vector(3.0, 2.0, 1.0);
+        addArea(&!f, &a, 2062260);
+        addArea(&!f, &b, 16744206);
+        addArea(&!f, &c, 24930);
+        setLegend(&!f, "eines\nder beiden\nund das dritte");
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "width='10' height='10'") = 3, "three colour fields");
+        assertTrue(contains(asSpan(&svg), "<rect x='70' y='154'") and contains(asSpan(&svg), "<rect x='130' y='154'"), "two names in the first row");
+        assertTrue(contains(asSpan(&svg), "<rect x='70' y='170'"), "the third name in the second row");
+        assertTrue(contains(asSpan(&svg), "L 280,123 L 245,123 L 175,123 L 105,123 L 70,123 Z"), "the plot ends at 123, over the legend");
+        assertTrue(contains(asSpan(&svg), ">und das dritte</text>"), "the third name stays whole");
+        destroyString(svg);
+        destroyNdArray(a);
+        destroyNdArray(b);
+        destroyNdArray(c);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- A figure of 640 by 480 with n areas of the three values 1, 2, 3 in
+    -- blue, and the names Messreihe Nummer 1 to n in the legend.
+    function manyNamedAreas(n: Index): Figure is
+        var f: Figure := figure(640, 480);
+        var k: Index := 0;
+        while k < n do
+            let values: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+            addArea(&!f, &values, 2062260);
+            destroyNdArray(values);
+            k := k + 1;
+        end while;
+        let names: String := longNames(n);
+        setLegend(&!f, asSpan(&names));
+        destroyString(names);
+        return f;
+    end;
+
+    -- A legend whose names do not fit below the plot is refused with a
+    -- message instead of drawn without the names: 640 by 100 has 5 pixels
+    -- below the plot, and the legend needs 30 plus 16 for its first row.
+    function legendWithoutRoom(): Unit is
+        var f: Figure := figure(640, 100);
+        let values: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        addArea(&!f, &values, 2062260);
+        setLegend(&!f, "one");
+        let svg: String := renderSvg(&f);
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        return nil;
+    end;
+
+    -- Every name of a long legend is drawn, in a further row when the names
+    -- of one row do not fit, so that the plot grows shorter instead of a
+    -- name going missing; and a figure without the room for the names is
+    -- refused instead of drawn without them.
+    function testLegendKeepsEveryName(): Unit is
+        let f: Figure := manyNamedAreas(40);
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "width='10' height='10'") = 40, "a colour field for each of the 40 names");
+        assertTrue(countOf(asSpan(&svg), "font-size='11' text-anchor='start'") = 40, "a name for each of the 40 series");
+        assertTrue(contains(asSpan(&svg), ">Messreihe Nummer 1</text>"), "the first name is drawn whole");
+        assertTrue(contains(asSpan(&svg), ">Messreihe Nummer 40</text>"), "the last name is drawn whole");
+        assertTrue(not contains(asSpan(&svg), "Messreihe Nummer 41"), "and no name beyond the 40");
+        -- The 40 names wrap into 14 rows, which need 30 + 14 * 16 = 254
+        -- pixels: the plot ends at 171 and the last row of names stands at
+        -- 409, its colour field at 410.
+        assertTrue(contains(asSpan(&svg), "620,171"), "the plot grew shorter by the room of the 14 rows of the legend");
+        assertTrue(contains(asSpan(&svg), "<rect x='70' y='410'"), "the last row of the legend stands under the rows before it");
+        destroyString(svg);
+        let png: String := renderPng(&f);
+        case decodePng(asSpan(&png), 1000000) of
+            when Right(right as image: Image) do
+                assertTrue(imageWidth(&image) = 640, "640 wide");
+                -- The pixel font is one pixel narrower to each name than the
+                -- svg font, so the PNG wraps the same 40 names into 13 rows:
+                -- the first at 201, the last at 393, its text in the rows 394
+                -- to 400.  The room the frame reserved holds them all.
+                assertTrue(blackIn(&image, 640, 202, 208) > 0, "the first row of names is drawn in the PNG too");
+                assertTrue(blackIn(&image, 640, 393, 401) > 0, "the last row of names is drawn in the PNG too");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the image is read back");
+        end case;
+        destroyString(png);
+        destroyFigure(f);
+        -- The control: two names give two fields and two names, three give
+        -- three, so a name left out would show.
+        let g: Figure := manyNamedAreas(3);
+        let g_svg: String := renderSvg(&g);
+        assertTrue(countOf(asSpan(&g_svg), "width='10' height='10'") = 3, "three names give three colour fields");
+        assertTrue(countOf(asSpan(&g_svg), "text-anchor='start'") = 3, "three names give three texts");
+        destroyString(g_svg);
+        destroyFigure(g);
+        -- A figure of 640 by 100 cannot hold one row of names: it is refused,
+        -- not drawn without them.
+        if childCanRun() then
+            assertTrue(refusedInChild("testRefusals", "legendNoRoom", "the names of the legend need more room"), "a legend that cannot fit below the plot is refused");
+        end if;
+        return nil;
+    end;
+
+    -- The PNG of an area with a legend, dark: a PNG of its size, and the
+    -- same figure gives the same bytes twice.
+    function testPngAreaLegendDark(): Unit is
+        var f: Figure := areaFigure();
+        setLegend(&!f, "the area");
+        setDark(&!f, true);
+        let png: String := renderPng(&f);
+        assertTrue(contains(asSpan(&png), "PNG"), "the signature of PNG");
+        case decodePng(asSpan(&png), 1000000) of
+            when Right(right as image: Image) do
+                assertTrue(imageWidth(&image) = 640, "640 wide");
+                assertTrue((byteAt(&image, 0) = 30) and (byteAt(&image, 1) = 30) and (byteAt(&image, 2) = 30), "the dark ground at the corner");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the image is read back");
+        end case;
+        let again: String := renderPng(&f);
+        assertTrue(equal(asSpan(&png), asSpan(&again)), "the same figure gives the same bytes twice");
+        destroyString(again);
+        destroyString(png);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- Two colours: the blue 1f77b4 and the orange ff7f50.
+    function paletteTwo(): Buffer[Nat32] is
+        var colors: Buffer[Nat32] := allocateEmpty();
+        insertBack(&!colors, 2062260);
+        insertBack(&!colors, 16744272);
+        return colors;
+    end;
+
+    -- Three colours: blue 1f77b4, orange ff7f50 and green 319b49.
+    function paletteThree(): Buffer[Nat32] is
+        var colors: Buffer[Nat32] := allocateEmpty();
+        insertBack(&!colors, 2062260);
+        insertBack(&!colors, 16744272);
+        insertBack(&!colors, 3251017);
+        return colors;
+    end;
+
+    -- A vector of four values.
+    function quad(a: Float64, b: Float64, c: Float64, d: Float64): NdArray[Float64] is
+        var values: Buffer[Float64] := allocateEmpty();
+        insertBack(&!values, a);
+        insertBack(&!values, b);
+        insertBack(&!values, c);
+        insertBack(&!values, d);
+        var shape: Buffer[Index] := allocateEmpty();
+        insertBack(&!shape, 4);
+        let made: NdArray[Float64] := fromSpan(wholeSpan(&shape), wholeSpan(&values));
+        destroyFree(shape);
+        destroyFree(values);
+        return made;
+    end;
+
+    -- A figure that never calls setPie gives the svg of the base commit,
+    -- byte for byte, also when a pie was drawn and given back before it.
+    function testSvgWithoutPieUnchanged(): Unit is
+        var pie: Figure := figure(300, 200);
+        let share: NdArray[Float64] := vector(1.0, 1.0, 2.0);
+        var share_colors: Buffer[Nat32] := paletteTwo();
+        setPie(&!pie, &share, wholeSpan(&share_colors));
+        let pie_svg: String := renderSvg(&pie);
+        destroyString(pie_svg);
+        destroyFigure(pie);
+        destroyNdArray(share);
+        destroyFree(share_colors);
+        let f: Figure := lineFigure();
+        let svg: String := renderSvg(&f);
+        assertTrue(equal(asSpan(&svg), "<svg xmlns='http://www.w3.org/2000/svg' width='640' height='480' viewBox='0 0 640 480'>\n<rect x='0' y='0' width='640' height='480' fill='#ffffff'/>\n<polyline fill='none' stroke-width='1.5' stroke='#1f77b4' points='95,407.5 345,57.5 595,232.5'/>\n<line x1='70' y1='425' x2='620' y2='425' stroke='#000000'/>\n<line x1='70' y1='40' x2='70' y2='425' stroke='#000000'/>\n<line x1='95' y1='425' x2='95' y2='430' stroke='#000000'/>\n<text x='95' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>0</text>\n<line x1='220' y1='425' x2='220' y2='430' stroke='#000000'/>\n<text x='220' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>1</text>\n<line x1='345' y1='425' x2='345' y2='430' stroke='#000000'/>\n<text x='345' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>2</text>\n<line x1='470' y1='425' x2='470' y2='430' stroke='#000000'/>\n<text x='470' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>3</text>\n<line x1='595' y1='425' x2='595' y2='430' stroke='#000000'/>\n<text x='595' y='443' font-family='sans-serif' font-size='11' text-anchor='middle'>4</text>\n<line x1='65' y1='407.5' x2='70' y2='407.5' stroke='#000000'/>\n<text x='62' y='411.5' font-family='sans-serif' font-size='11' text-anchor='end'>0</text>\n<line x1='65' y1='337.5' x2='70' y2='337.5' stroke='#000000'/>\n<text x='62' y='341.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.1</text>\n<line x1='65' y1='267.5' x2='70' y2='267.5' stroke='#000000'/>\n<text x='62' y='271.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.2</text>\n<line x1='65' y1='197.5' x2='70' y2='197.5' stroke='#000000'/>\n<text x='62' y='201.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.3</text>\n<line x1='65' y1='127.5' x2='70' y2='127.5' stroke='#000000'/>\n<text x='62' y='131.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.4</text>\n<line x1='65' y1='57.5' x2='70' y2='57.5' stroke='#000000'/>\n<text x='62' y='61.5' font-family='sans-serif' font-size='11' text-anchor='end'>0.5</text>\n<text x='320' y='24' font-family='sans-serif' font-size='16' text-anchor='middle'>a &amp; b</text>\n<text x='345' y='468' font-family='sans-serif' font-size='13' text-anchor='middle'>time</text>\n<text transform='translate(18,232.5) rotate(-90)' font-family='sans-serif' font-size='13' text-anchor='middle'>level</text>\n</svg>\n"), "the svg of the line is the one from before the pie, byte for byte");
+        assertTrue(not contains(asSpan(&svg), "<path d="), "no slice in a figure without setPie");
+        assertTrue(not contains(asSpan(&svg), "<circle "), "no full circle either");
+        destroyString(svg);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- The values 1, 1 and 2 give three slices from the top clockwise, one of
+    -- a half and two of a quarter; setLegend asks for the legend and the
+    -- names of the categories stand in it, a name on no slice.
+    function testPieThreeSlices(): Unit is
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "Alpha\nBeta\nGamma");
+        setLegend(&!f, "shares");
+        let values: NdArray[Float64] := vector(1.0, 1.0, 2.0);
+        var colors: Buffer[Nat32] := paletteThree();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<path d='M ") = 3, "three slices");
+        assertTrue(countOf(asSpan(&svg), "<path d='M ") = 3, "exactly one path for each of the three slices");
+        assertTrue(contains(asSpan(&svg), "<path d='M 345,209.5 L 345,50 A 159.5,159.5 0 0,1 504.5,209.5 Z' fill='#1f77b4'/>"), "the first quarter from the top to the right");
+        assertTrue(contains(asSpan(&svg), "<path d='M 345,209.5 L 504.5,209.5 A 159.5,159.5 0 0,1 345,369 Z' fill='#ff7f50'/>"), "the second quarter from the right to the bottom");
+        assertTrue(contains(asSpan(&svg), "<path d='M 345,209.5 L 345,369 A 159.5,159.5 0 0,1 345,50 Z' fill='#319b49'/>"), "the half from the bottom back to the top");
+        assertTrue(countOf(asSpan(&svg), "%</text>") = 0, "no percentage on a slice, the legend is the only naming");
+        assertTrue(contains(asSpan(&svg), ">Alpha</text>") and contains(asSpan(&svg), ">Beta</text>") and contains(asSpan(&svg), ">Gamma</text>"), "the names of the categories in the legend");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- A single drawn value is a full circle, no degenerate arc.
+    function testPieSingleSliceIsAFullCircle(): Unit is
+        var f: Figure := figure(640, 480);
+        let values: NdArray[Float64] := vector(3.0, 0.0, 0.0);
+        var colors: Buffer[Nat32] := paletteThree();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<circle cx='345' cy='232.5' r='182.5' fill='#1f77b4'/>") = 1, "one full circle");
+        assertTrue(countOf(asSpan(&svg), "<path ") = 0, "no arc, degenerate or otherwise");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- A pie and a figure with categories but no series are drawn the same
+    -- with setHorizontal as without: it lies only with bars from addBars.
+    function testSetHorizontalLeavesAPieAlone(): Unit is
+        var plain: Figure := figure(640, 480);
+        setCategories(&!plain, "Ein sehr langer Rubrikenname\nFebruar\nMaerz");
+        let plain_values: NdArray[Float64] := vector(1.0, 1.0, 2.0);
+        var plain_colors: Buffer[Nat32] := paletteThree();
+        setPie(&!plain, &plain_values, wholeSpan(&plain_colors));
+        var side: Figure := figure(640, 480);
+        setCategories(&!side, "Ein sehr langer Rubrikenname\nFebruar\nMaerz");
+        setHorizontal(&!side, true);
+        let side_values: NdArray[Float64] := vector(1.0, 1.0, 2.0);
+        var side_colors: Buffer[Nat32] := paletteThree();
+        setPie(&!side, &side_values, wholeSpan(&side_colors));
+        let plain_svg: String := renderSvg(&plain);
+        let side_svg: String := renderSvg(&side);
+        assertTrue(equal(asSpan(&plain_svg), asSpan(&side_svg)), "setHorizontal leaves the pie as it was");
+        let plain_png: String := renderPng(&plain);
+        let side_png: String := renderPng(&side);
+        assertTrue(equal(asSpan(&plain_png), asSpan(&side_png)), "and the PNG too");
+        destroyString(plain_svg);
+        destroyString(side_svg);
+        destroyString(plain_png);
+        destroyString(side_png);
+        destroyFigure(plain);
+        destroyFigure(side);
+        destroyNdArray(plain_values);
+        destroyNdArray(side_values);
+        destroyFree(plain_colors);
+        destroyFree(side_colors);
+        return nil;
+    end;
+
+    -- A heatmap with categories is drawn the same with setHorizontal.
+    function testSetHorizontalLeavesAHeatmapAlone(): Unit is
+        var plain: Figure := figure(640, 480);
+        setCategories(&!plain, "A\nB\nC");
+        let plain_cells: NdArray[Float64] := grid();
+        setHeatmap(&!plain, &plain_cells);
+        var side: Figure := figure(640, 480);
+        setCategories(&!side, "A\nB\nC");
+        setHorizontal(&!side, true);
+        let side_cells: NdArray[Float64] := grid();
+        setHeatmap(&!side, &side_cells);
+        let plain_svg: String := renderSvg(&plain);
+        let side_svg: String := renderSvg(&side);
+        assertTrue(equal(asSpan(&plain_svg), asSpan(&side_svg)), "setHorizontal leaves the heatmap as it was");
+        destroyString(plain_svg);
+        destroyString(side_svg);
+        destroyFigure(plain);
+        destroyFigure(side);
+        destroyNdArray(plain_cells);
+        destroyNdArray(side_cells);
+        return nil;
+    end;
+
+    -- A figure with categories and no series at all is drawn the same with
+    -- setHorizontal: there is no bar to lay down.
+    function testSetHorizontalLeavesASerieslessFigureAlone(): Unit is
+        var plain: Figure := figure(640, 480);
+        setCategories(&!plain, "A\nB\nC");
+        var side: Figure := figure(640, 480);
+        setCategories(&!side, "A\nB\nC");
+        setHorizontal(&!side, true);
+        let plain_svg: String := renderSvg(&plain);
+        let side_svg: String := renderSvg(&side);
+        assertTrue(equal(asSpan(&plain_svg), asSpan(&side_svg)), "setHorizontal leaves a figure without a series as it was");
+        destroyString(plain_svg);
+        destroyString(side_svg);
+        destroyFigure(plain);
+        destroyFigure(side);
+        return nil;
+    end;
+
+    -- The narrowest legal figure keeps a radius of its own: no arc with a
+    -- negative radius, and the PNG carries the colour of a slice.
+    function testPieNarrowFigureKeepsItsRadius(): Unit is
+        var f: Figure := figure(100, 480);
+        let values: NdArray[Float64] := pair(1.0, 1.0);
+        var colors: Buffer[Nat32] := paletteTwo();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(not contains(asSpan(&svg), "A -"), "no arc of a negative radius");
+        assertTrue(contains(asSpan(&svg), "A 2.5,2.5"), "the radius of the small plot");
+        destroyString(svg);
+        let png: String := renderPng(&f);
+        case decodePng(asSpan(&png), 400000) of
+            when Right(right as image: Image) do
+                var blue: Index := 0;
+                var orange: Index := 0;
+                var y: Index := 0;
+                while y < 480 do
+                    var x: Index := 0;
+                    while x < 100 do
+                        if blueAt(&image, x, y) then
+                            blue := blue + 1;
+                        end if;
+                        if (pixelByte(&image, x, y, 0) = 255) and ((pixelByte(&image, x, y, 1) = 127) and (pixelByte(&image, x, y, 2) = 80)) then
+                            orange := orange + 1;
+                        end if;
+                        x := x + 1;
+                    end while;
+                    y := y + 1;
+                end while;
+                assertTrue((blue > 0) and (orange > 0), "both slices are drawn in the PNG");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the image is read back");
+        end case;
+        destroyString(png);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- Three values whose sum overflows a double write no NaN coordinate and
+    -- keep three equal thirds; two of them fill the PNG in both colours.
+    function testPieHugeValuesKeepTheirShares(): Unit is
+        let huge: Float64 := power(10.0, 308.0);
+        var f: Figure := figure(640, 480);
+        let values: NdArray[Float64] := vector(huge, huge, huge);
+        var colors: Buffer[Nat32] := paletteThree();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(not contains(asSpan(&svg), "nan"), "no NaN in the svg");
+        assertTrue(not contains(asSpan(&svg), "inf"), "no infinity in the svg");
+        assertTrue(countOf(asSpan(&svg), "<path d='M ") = 3, "three slices");
+        assertTrue(contains(asSpan(&svg), "503.05,323.75"), "a third of the turn, not a collapsed arc");
+        destroyString(svg);
+        var two: Figure := figure(640, 480);
+        let both: NdArray[Float64] := pair(huge, huge);
+        var two_colors: Buffer[Nat32] := paletteTwo();
+        setPie(&!two, &both, wholeSpan(&two_colors));
+        let png: String := renderPng(&two);
+        case decodePng(asSpan(&png), 400000) of
+            when Right(right as image: Image) do
+                var blue: Index := 0;
+                var orange: Index := 0;
+                var y: Index := 0;
+                while y < 480 do
+                    var x: Index := 0;
+                    while x < 640 do
+                        if blueAt(&image, x, y) then
+                            blue := blue + 1;
+                        end if;
+                        if (pixelByte(&image, x, y, 0) = 255) and ((pixelByte(&image, x, y, 1) = 127) and (pixelByte(&image, x, y, 2) = 80)) then
+                            orange := orange + 1;
+                        end if;
+                        x := x + 1;
+                    end while;
+                    y := y + 1;
+                end while;
+                assertTrue((blue > 0) and (orange > 0), "both halves in the PNG, not one colour whole");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the image is read back");
+        end case;
+        destroyString(png);
+        destroyFigure(f);
+        destroyFigure(two);
+        destroyNdArray(values);
+        destroyNdArray(both);
+        destroyFree(colors);
+        destroyFree(two_colors);
+        return nil;
+    end;
+
+    -- A dominant value rounds its arc's start and end to two different
+    -- points, so a renderer keeps the slice drawn.
+    function testPieDominantValueKeepsItsArc(): Unit is
+        var f: Figure := figure(640, 480);
+        let values: NdArray[Float64] := pair(1000000.0, 1.0);
+        var colors: Buffer[Nat32] := paletteTwo();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<path d='M ") = 2, "both slices are paths");
+        assertTrue(contains(asSpan(&svg), "L 344,50 A 182.5,182.5"), "the small slice starts one unit left of the top");
+        assertTrue(contains(asSpan(&svg), "0 1,1 344,50 Z"), "the large slice ends one unit left of the top, a proper large arc");
+        assertTrue(not contains(asSpan(&svg), "L 345,50 A 182.5,182.5 0 1,1 345,50"), "no arc from a point to itself");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- A name of ten umlauts fits ten characters of room and is drawn whole,
+    -- as a name of ten ASCII letters is.
+    function testUmlautNameFitsItsRoom(): Unit is
+        var ascii: Figure := figure(640, 480);
+        setCategories(&!ascii, "aaaaaaaaaa");
+        setHorizontal(&!ascii, true);
+        let ascii_row: NdArray[Float64] := pair(1.0, 2.0);
+        addBars(&!ascii, &ascii_row, 2062260);
+        var umlaut: Figure := figure(640, 480);
+        let name: String := umlautName(10);
+        setCategories(&!umlaut, asSpan(&name));
+        setHorizontal(&!umlaut, true);
+        let umlaut_row: NdArray[Float64] := pair(1.0, 2.0);
+        addBars(&!umlaut, &umlaut_row, 2062260);
+        let ascii_svg: String := renderSvg(&ascii);
+        let umlaut_svg: String := renderSvg(&umlaut);
+        assertTrue(contains(asSpan(&ascii_svg), ">aaaaaaaaaa</text>"), "the ASCII name whole");
+        assertTrue(contains(asSpan(&umlaut_svg), ">ääääääääää</text>"), "the umlaut name whole too, no ...");
+        destroyString(ascii_svg);
+        destroyString(umlaut_svg);
+        destroyFigure(ascii);
+        destroyFigure(umlaut);
+        destroyNdArray(ascii_row);
+        destroyNdArray(umlaut_row);
+        destroyString(name);
+        return nil;
+    end;
+
+    -- A NaN, a zero and a negative value give no slice; the 3 next to them
+    -- is the only one, a full circle.
+    function testPieSkipsNaNZeroAndNegative(): Unit is
+        let nan: Float64 := float64FromBits(9221120237041090560);
+        var f: Figure := figure(640, 480);
+        let values: NdArray[Float64] := quad(nan, 0.0, 0.0 - 1.0, 3.0);
+        var colors: Buffer[Nat32] := paletteThree();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<circle ") = 1, "exactly one slice");
+        assertTrue(countOf(asSpan(&svg), "<path ") = 0, "no slice for the NaN, the zero or the negative value");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- A zero among the values draws no slice of its own but keeps its entry
+    -- in the legend, so every category is named.
+    function testPieZeroSliceKeepsItsLegendEntry(): Unit is
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "Alpha\nBeta\nGamma");
+        setLegend(&!f, "shares");
+        let values: NdArray[Float64] := vector(1.0, 0.0, 2.0);
+        var colors: Buffer[Nat32] := paletteThree();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<path d='M ") = 2, "the zero contributes no slice");
+        assertTrue(countOf(asSpan(&svg), "fill='#ff7f50'/>") = 1, "the orange stands only in the legend of the zero, not on a slice");
+        assertTrue(contains(asSpan(&svg), ">Alpha</text>") and contains(asSpan(&svg), ">Beta</text>") and contains(asSpan(&svg), ">Gamma</text>"), "all three names of the categories");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- Without setLegend a pie draws no legend; the categories are named
+    -- then in no place, as decided: the legend is the only naming.
+    function testPieLegendOnlyWithSetLegend(): Unit is
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "Alpha\nBeta\nGamma");
+        let values: NdArray[Float64] := vector(1.0, 1.0, 2.0);
+        var colors: Buffer[Nat32] := paletteThree();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<path d='M ") = 3, "three slices, legend or not");
+        assertTrue(not contains(asSpan(&svg), ">Alpha</text>"), "no name without setLegend");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- Only zeros: no slice and no abort; the title and the frame stay.
+    function testPieOfZerosDrawsOnlyTheTitle(): Unit is
+        var f: Figure := figure(640, 480);
+        setTitle(&!f, "leer");
+        let values: NdArray[Float64] := vector(0.0, 0.0, 0.0);
+        var colors: Buffer[Nat32] := paletteThree();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<path ") = 0 and countOf(asSpan(&svg), "<circle ") = 0, "no slice");
+        assertTrue(contains(asSpan(&svg), ">leer</text>"), "only the title is drawn");
+        assertTrue(contains(asSpan(&svg), "</svg>"), "the document is whole, nothing aborted");
+        let png: String := renderPng(&f);
+        assertTrue(contains(asSpan(&png), "PNG"), "the image is written too");
+        destroyString(png);
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- Four values over two colours: the colours repeat, the first and the
+    -- third share the blue, the second and the fourth the orange.
+    function testPieColorsRepeat(): Unit is
+        var f: Figure := figure(640, 480);
+        let values: NdArray[Float64] := quad(1.0, 2.0, 3.0, 4.0);
+        var colors: Buffer[Nat32] := paletteTwo();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        assertTrue(countOf(asSpan(&svg), "<path d='M ") = 4, "four slices");
+        assertTrue(countOf(asSpan(&svg), "fill='#1f77b4'/>") = 2, "the blue on the first and the third slice");
+        assertTrue(countOf(asSpan(&svg), "fill='#ff7f50'/>") = 2, "the orange on the second and the fourth");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- The same pie twice gives the same svg, byte for byte.
+    function testPieSvgIsDeterministic(): Unit is
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "Alpha\nBeta\nGamma");
+        setLegend(&!f, "shares");
+        let values: NdArray[Float64] := vector(1.0, 1.0, 2.0);
+        var colors: Buffer[Nat32] := paletteThree();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        let again: String := renderSvg(&f);
+        assertTrue(equal(asSpan(&svg), asSpan(&again)), "the same input gives the same svg, byte for byte");
+        destroyString(again);
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- setDark changes the pie: the ground 1e1e1e instead of ffffff, so the
+    -- dark svg differs from the light one.
+    function testPieDarkDiffersFromLight(): Unit is
+        var f: Figure := figure(640, 480);
+        let values: NdArray[Float64] := vector(1.0, 1.0, 2.0);
+        var colors: Buffer[Nat32] := paletteThree();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let light: String := renderSvg(&f);
+        setDark(&!f, true);
+        let dark: String := renderSvg(&f);
+        assertTrue(not equal(asSpan(&light), asSpan(&dark)), "the dark svg differs from the light one");
+        assertTrue(contains(asSpan(&light), "fill='#ffffff'"), "the light ground");
+        assertTrue(contains(asSpan(&dark), "fill='#1e1e1e'"), "the dark ground 1e1e1e");
+        destroyString(dark);
+        destroyString(light);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- The PNG of a pie: a PNG, the same bytes twice, and with setDark
+    -- another ground.
+    function testPngOfAPie(): Unit is
+        var f: Figure := figure(640, 480);
+        let values: NdArray[Float64] := vector(1.0, 1.0, 2.0);
+        var colors: Buffer[Nat32] := paletteTwo();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let png: String := renderPng(&f);
+        assertTrue(contains(asSpan(&png), "PNG"), "the signature of PNG");
+        let again: String := renderPng(&f);
+        assertTrue(equal(asSpan(&png), asSpan(&again)), "the same pie gives the same bytes twice");
+        case decodePng(asSpan(&png), 1000000) of
+            when Right(right as image: Image) do
+                assertTrue(imageWidth(&image) = 640, "640 wide");
+                assertTrue(imageHeight(&image) = 480, "480 high");
+                assertTrue((byteAt(&image, 0) = 255) and (byteAt(&image, 1) = 255) and (byteAt(&image, 2) = 255), "the light ground at the corner");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the image is read back");
+        end case;
+        setDark(&!f, true);
+        let dark: String := renderPng(&f);
+        assertTrue(not equal(asSpan(&png), asSpan(&dark)), "the dark figure is another image");
+        case decodePng(asSpan(&dark), 1000000) of
+            when Right(right as image: Image) do
+                assertTrue(imageWidth(&image) = 640, "640 wide");
+                assertTrue(imageHeight(&image) = 480, "480 high");
+                assertTrue((byteAt(&image, 0) = 30) and (byteAt(&image, 1) = 30) and (byteAt(&image, 2) = 30), "the dark ground at the corner");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the dark image is read back");
+        end case;
+        destroyString(dark);
+        destroyString(again);
+        destroyString(png);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+
+    -- The control: two values give two slices, so the count of three that
+    -- the test above asserts does fail when a value is missing.
+    function testPieSliceCountControl(): Unit is
+        var f: Figure := figure(640, 480);
+        let values: NdArray[Float64] := pair(1.0, 1.0);
+        var colors: Buffer[Nat32] := paletteThree();
+        setPie(&!f, &values, wholeSpan(&colors));
+        let svg: String := renderSvg(&f);
+        let with_two: Index := countOf(asSpan(&svg), "<path d='M ");
+        assertTrue(with_two = 2, "two values give two slices");
+        assertTrue(not (with_two = 3), "the count of three asserted above bites");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(values);
+        destroyFree(colors);
+        return nil;
+    end;
+    ---
+    --- setHorizontal and setColors
+    ---
+
+    -- A figure of 640 by 480 with the categories A, B and C and one row of
+    -- bars over them, the values a, b and c, lying down when horizontal.
+    function threeBars(horizontal: Bool, stacked: Bool, a: Float64, b: Float64, c: Float64): Figure is
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "A\nB\nC");
+        setHorizontal(&!f, horizontal);
+        setStacked(&!f, stacked);
+        let row: NdArray[Float64] := vector(a, b, c);
+        addBars(&!f, &row, 2062260);
+        destroyNdArray(row);
+        return f;
+    end;
+
+    -- Two rows of bars over the categories A, B and C, lying down when
+    -- horizontal and in the given colours.
+    function twoRows(horizontal: Bool, stacked: Bool, first: Nat32, second: Nat32): Figure is
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "A\nB\nC");
+        setHorizontal(&!f, horizontal);
+        setStacked(&!f, stacked);
+        let one: NdArray[Float64] := vector(1.0, 1.0, 1.0);
+        let two: NdArray[Float64] := vector(2.0, 2.0, 2.0);
+        addBars(&!f, &one, first);
+        addBars(&!f, &two, second);
+        destroyNdArray(one);
+        destroyNdArray(two);
+        return f;
+    end;
+
+    -- A name of n times the letter a umlaut, two bytes each in UTF-8.
+    function umlautName(n: Index): String is
+        var b: StringBuilder := makeStringBuilder();
+        var i: Index := 0;
+        while i < n do
+            writeString(&!b, "ä");
+            i := i + 1;
+        end while;
+        return finalize(b);
+    end;
+
+    -- Case 1, the counter-case first: setHorizontal(false) changes nothing,
+    -- the svg and the PNG are those of a figure without the call.
+    function testSetHorizontalFalseChangesNothing(): Unit is
+        let a: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        let b: NdArray[Float64] := vector(2.0, 2.0, 1.0);
+        let plain: Figure := categoryFigure(false, true, a, b);
+        var called: Figure := figure(640, 480);
+        setCategories(&!called, "Alpha\nBeta\nGamma");
+        setStacked(&!called, false);
+        setHorizontal(&!called, false);
+        let row_a: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        let row_b: NdArray[Float64] := vector(2.0, 2.0, 1.0);
+        addBars(&!called, &row_a, 2062260);
+        addBars(&!called, &row_b, 16744206);
+        destroyNdArray(row_a);
+        destroyNdArray(row_b);
+        let plain_svg: String := renderSvg(&plain);
+        let called_svg: String := renderSvg(&called);
+        assertTrue(equal(asSpan(&plain_svg), asSpan(&called_svg)), "setHorizontal false gives the same svg");
+        let plain_png: String := renderPng(&plain);
+        let called_png: String := renderPng(&called);
+        assertTrue(equal(asSpan(&plain_png), asSpan(&called_png)), "setHorizontal false gives the same PNG");
+        destroyString(plain_svg);
+        destroyString(called_svg);
+        destroyString(plain_png);
+        destroyString(called_png);
+        destroyFigure(plain);
+        destroyFigure(called);
+        return nil;
+    end;
+
+    -- Case 2: a figure with a line is drawn as it was, setHorizontal(true) or not.
+    function testSetHorizontalLeavesALineAlone(): Unit is
+        let plain: Figure := lineFigure();
+        var side: Figure := lineFigure();
+        setHorizontal(&!side, true);
+        let plain_svg: String := renderSvg(&plain);
+        let side_svg: String := renderSvg(&side);
+        assertTrue(equal(asSpan(&plain_svg), asSpan(&side_svg)), "a line is drawn as before");
+        destroyString(plain_svg);
+        destroyString(side_svg);
+        destroyFigure(plain);
+        destroyFigure(side);
+        return nil;
+    end;
+
+    -- Case 3: one row of 10, 20 and 40 lying down gives three bars of equal
+    -- height, the widths in the ratio 1 to 2 to 4 and the same left edge;
+    -- upright the three have equal widths.
+    function testHorizontalBarsLieWithTheValues(): Unit is
+        let f: Figure := threeBars(true, false, 10.0, 20.0, 40.0);
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), "<rect x='70' y='309.5' width='137.5' height='102.67'"), "the bar of 10");
+        assertTrue(contains(asSpan(&svg), "<rect x='70' y='181.17' width='275' height='102.67'"), "the bar of 20, twice as wide");
+        assertTrue(contains(asSpan(&svg), "<rect x='70' y='52.83' width='550' height='102.67'"), "the bar of 40, four times the first");
+        destroyString(svg);
+        destroyFigure(f);
+        let upright: Figure := threeBars(false, false, 10.0, 20.0, 40.0);
+        let up_svg: String := renderSvg(&upright);
+        assertTrue(countOf(asSpan(&up_svg), "width='146.67'") = 3, "upright the three bars have equal widths");
+        destroyString(up_svg);
+        destroyFigure(upright);
+        return nil;
+    end;
+
+    -- Case 4: the first category lies further down than the second: its bar
+    -- and its name stand lower, its name on the first group at 364.83 and
+    -- the name of the last at 108.17.
+    function testFirstCategoryAtTheBottom(): Unit is
+        let f: Figure := threeBars(true, false, 1.0, 2.0, 3.0);
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), "<rect x='70' y='309.5' width='183.33' height='102.67'"), "the bar of the first category lies lowest");
+        assertTrue(contains(asSpan(&svg), "<rect x='70' y='52.83' width='550' height='102.67'"), "the bar of the third lies highest");
+        assertTrue(contains(asSpan(&svg), "<text x='64' y='364.83' font-family='sans-serif' font-size='11' text-anchor='end'>A</text>"), "the first name below the second");
+        assertTrue(contains(asSpan(&svg), "<text x='64' y='108.17' font-family='sans-serif' font-size='11' text-anchor='end'>C</text>"), "the last name at the top");
+        destroyString(svg);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- Case 5: the negative value -1 gives a bar left of the zero point.
+    function testNegativeValueLiesLeftOfZero(): Unit is
+        let f: Figure := threeBars(true, false, 2.0, 0.0 - 1.0, 4.0);
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), "<rect x='70' y='181.17' width='110' height='102.67'"), "the bar of -1 runs from the left edge to the zero point");
+        assertTrue(contains(asSpan(&svg), "<rect x='180' y='309.5' width='220' height='102.67'"), "the bar of 2 runs from the zero point to the right");
+        assertTrue(not contains(asSpan(&svg), "width='-"), "no bar of a negative width");
+        destroyString(svg);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- Case 6: stacked, the second bar starts where the first ends.
+    function testStackedBarsLieOneAfterTheOther(): Unit is
+        let f: Figure := twoRows(true, true, 2062260, 16744206);
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), "<rect x='70' y='309.5' width='183.33' height='102.67' fill='#1f77b4'/>"), "the first row runs from the zero point to 1");
+        assertTrue(contains(asSpan(&svg), "<rect x='253.33' y='309.5' width='366.67' height='102.67' fill='#ff7f0e'/>"), "the second row starts where the first ends");
+        destroyString(svg);
+        destroyFigure(f);
+        return nil;
+    end;
+
+    -- Case 7: a name with an umlaut stands whole and right-aligned left of the axis.
+    function testUmlautNameStaysWhole(): Unit is
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, "Januar\nFebruar\nMärz");
+        setHorizontal(&!f, true);
+        let row: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        addBars(&!f, &row, 2062260);
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), "<text x='64' y='108.17' font-family='sans-serif' font-size='11' text-anchor='end'>März</text>"), "the name März whole, right-aligned");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(row);
+        return nil;
+    end;
+
+    -- Case 8: a name of 200 umlauts stays valid UTF-8, ends with "...", and
+    -- the left margin stays at 40 percent of the width.
+    function testLongNameIsCutAtACharacter(): Unit is
+        let name: String := umlautName(200);
+        var f: Figure := figure(640, 480);
+        setCategories(&!f, asSpan(&name));
+        setHorizontal(&!f, true);
+        let row: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        addBars(&!f, &row, 2062260);
+        let svg: String := renderSvg(&f);
+        assertTrue(isValid(asSpan(&svg)), "the svg stays valid UTF-8");
+        assertTrue(contains(asSpan(&svg), "ää..."), "the name ends with ... after a whole umlaut");
+        assertTrue(contains(asSpan(&svg), "<line x1='256' y1='40' x2='256' y2='425'"), "the axis stands at 256, 40 percent of 640");
+        assertTrue(not contains(asSpan(&svg), "ääääääääääääääääääääääääääääääääääääääää"), "fewer than 40 of the 200 characters are drawn");
+        destroyString(svg);
+        destroyFigure(f);
+        destroyNdArray(row);
+        destroyString(name);
+        return nil;
+    end;
+
+    -- Case 9: light and dark differ, the same call twice gives the same
+    -- bytes, and the PNG has the width and the height asked for.
+    function testHorizontalDarkAndSize(): Unit is
+        let light: Figure := threeBars(true, false, 10.0, 20.0, 40.0);
+        let light_svg: String := renderSvg(&light);
+        let light_again: String := renderSvg(&light);
+        assertTrue(equal(asSpan(&light_svg), asSpan(&light_again)), "the same figure gives the same svg twice");
+        destroyString(light_again);
+        var dark: Figure := threeBars(true, false, 10.0, 20.0, 40.0);
+        setDark(&!dark, true);
+        let dark_svg: String := renderSvg(&dark);
+        assertTrue(not equal(asSpan(&light_svg), asSpan(&dark_svg)), "the dark figure differs from the light");
+        let png: String := renderPng(&light);
+        case decodePng(asSpan(&png), 400000) of
+            when Right(right as image: Image) do
+                assertTrue(imageWidth(&image) = 640, "640 wide");
+                assertTrue(imageHeight(&image) = 480, "480 high");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the image is read back");
+        end case;
+        destroyString(light_svg);
+        destroyString(dark_svg);
+        destroyString(png);
+        destroyFigure(light);
+        destroyFigure(dark);
+        return nil;
+    end;
+
+    -- Case 10: setColors takes the ground fdf6e3 and the ink 073642 for
+    -- every text of the svg and for the first pixel of the PNG.
+    function testColorsOfTheCaller(): Unit is
+        var f: Figure := figure(640, 480);
+        setTitle(&!f, "Titel");
+        setXLabel(&!f, "x");
+        setYLabel(&!f, "y");
+        setCategories(&!f, "A\nB\nC");
+        setHorizontal(&!f, true);
+        setColors(&!f, 16643811, 472642);
+        let row: NdArray[Float64] := vector(1.0, 2.0, 3.0);
+        addBars(&!f, &row, 2062260);
+        let svg: String := renderSvg(&f);
+        assertTrue(contains(asSpan(&svg), "<rect x='0' y='0' width='640' height='480' fill='#fdf6e3'/>"), "the ground fdf6e3");
+        let texts: Index := countOf(asSpan(&svg), "<text ");
+        assertTrue(texts = 13, "thirteen text elements");
+        assertTrue(countOf(asSpan(&svg), "fill='#073642'") = texts, "no text in a colour other than 073642");
+        assertTrue(contains(asSpan(&svg), ">y</text>"), "the label of y is there");
+        destroyString(svg);
+        let png: String := renderPng(&f);
+        case decodePng(asSpan(&png), 400000) of
+            when Right(right as image: Image) do
+                assertTrue((byteAt(&image, 0) = 253) and ((byteAt(&image, 1) = 246) and (byteAt(&image, 2) = 227)), "the first pixel FD F6 E3");
+                destroyImage(image);
+            when Left(left as e: PngError) do
+                assertTrue(false, "the image is read back");
+        end case;
+        destroyString(png);
+        destroyFigure(f);
+        destroyNdArray(row);
+        return nil;
+    end;
+end module body.
